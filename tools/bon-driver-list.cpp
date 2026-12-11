@@ -3,7 +3,17 @@
 #include <windows.h>
 #include <filesystem>
 #include <iostream>
+#include <string>
 #include "IBonDriver2.h"
+
+static std::string ToUtf8(const wchar_t* text) {
+    if(!text || !*text) return {};
+    const int needed=WideCharToMultiByte(CP_UTF8,0,text,-1,nullptr,0,nullptr,nullptr);
+    if(needed<=1) return {};
+    std::string out(static_cast<size_t>(needed-1),'\0');
+    WideCharToMultiByte(CP_UTF8,0,text,-1,&out[0],needed,nullptr,nullptr);
+    return out;
+}
 
 int wmain(int argc,wchar_t** argv) {
     if(argc!=2) return 2;
@@ -22,7 +32,7 @@ int wmain(int argc,wchar_t** argv) {
         for(DWORD channel=0;channel<1000;++channel) {
             const auto* name=extended->EnumChannelName(space,channel);
             if(!name) break;
-            std::wcout<<space<<L'\t'<<channel<<L'\t'<<name<<L'\n';
+            std::cout<<space<<'\t'<<channel<<'\t'<<ToUtf8(name)<<'\n';
             ++count;
         }
     }

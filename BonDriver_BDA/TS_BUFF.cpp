@@ -42,13 +42,15 @@ TS_BUFF::~TS_BUFF(void)
 
 void TS_BUFF::SetSize(size_t buffSize, size_t maxCount)
 {
+	::EnterCriticalSection(&cs);
 	Purge();
 	SAFE_DELETE_ARRAY(TempBuff);
 	if (buffSize) {
 		TempBuff = new BYTE[buffSize];
 	}
 	BuffSize = buffSize;
-	MaxCount = maxCount;
+	MaxCount = (maxCount > 0) ? maxCount : 1;
+	::LeaveCriticalSection(&cs);
 }
 
 void TS_BUFF::Purge(void)
@@ -66,7 +68,7 @@ void TS_BUFF::Purge(void)
 void TS_BUFF::Add(TS_DATA *pItem)
 {
 	::EnterCriticalSection(&cs);
-	while (List.size() >= MaxCount) {
+	while (MaxCount > 0 && List.size() >= MaxCount && !List.empty()) {
 		// オーバーフローなら古いものを消す
 		SAFE_DELETE(List.front());
 		List.pop();
@@ -104,7 +106,7 @@ BOOL TS_BUFF::AddData(BYTE *pbyData, size_t size)
 
 		if (pItem) {
 			// FIFOへ追加
-			while (List.size() >= MaxCount) {
+			while (MaxCount > 0 && List.size() >= MaxCount && !List.empty()) {
 				// オーバーフローなら古いものを消す
 				SAFE_DELETE(List.front());
 				List.pop();
@@ -131,5 +133,8 @@ TS_DATA * TS_BUFF::Get(void)
 
 size_t TS_BUFF::Size(void)
 {
-	return List.size();
+	::EnterCriticalSection(&cs);
+	size_t size = List.size();
+	::LeaveCriticalSection(&cs);
+	return size;
 }

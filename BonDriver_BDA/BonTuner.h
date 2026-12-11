@@ -81,7 +81,7 @@ public:
 	static void Init(HMODULE hModule);
 
 	// 静的変数の解放
-	static void Finalize(void);
+	static void Finalize(BOOL bProcessTerminating = FALSE);
 
 	////////////////////////////////////////
 	// 静的メンバ変数
@@ -195,7 +195,7 @@ protected:
 	// CCOM処理専用スレッドから呼び出される関数
 	const BOOL _OpenTuner(void);
 	void PrepareBoardForOpen(void);
-	void _CloseTuner(void);
+	void _CloseTuner(BOOL bReOpen = FALSE);
 	const BOOL _SetChannel(const DWORD dwSpace, const DWORD dwChannel);
 	const float _GetSignalLevel(void);
 	const BOOL _IsTunerOpening(void);
@@ -336,7 +336,7 @@ protected:
 		{
 			if (state) {
 				//正常
-				bSignalLockErr = FALSE;
+				bBitRateErr = FALSE;
 			}
 			else {
 				// 異常
@@ -648,6 +648,8 @@ protected:
 		DWORD dwNumChannel;								// チャンネル数
 		TuningSpaceData(void)
 			: FrequencyOffset(0),
+			  DVBSystemTypeNumber(0),
+			  TSMFMode(0),
 			  dwNumChannel(0)
 		{
 		};
@@ -734,6 +736,7 @@ protected:
 
 	// デコードイベント
 	HANDLE m_hOnDecodeEvent;
+	HANDLE m_hCloseEvent;
 
 	// 受信TSデータバッファ
 	TS_BUFF m_TsBuff;
@@ -795,9 +798,9 @@ protected:
 		inline DWORD CheckRate(void)
 		{
 			DWORD total = 0;
+			::EnterCriticalSection(&csRateLast);
 			DWORD Tick = ::GetTickCount();
-			if (Tick - LastTick > 1000) {
-				::EnterCriticalSection(&csRateLast);
+			if (Tick - LastTick >= 1000) {
 				for (unsigned int i = (sizeof(RateLast) / sizeof(RateLast[0])) - 1; i > 0; i--) {
 					RateLast[i] = RateLast[i - 1];
 					total += RateLast[i];
@@ -812,9 +815,9 @@ protected:
 				if (DataCount)
 					Rate = ((double)total / (double)DataCount) / 131072.0;
 				LastTick = Tick;
-				::LeaveCriticalSection(&csRateLast);
 			}
 			DWORD remain = 1000 - (Tick - LastTick);
+			::LeaveCriticalSection(&csRateLast);
 			return (remain > 1000) ? 1000 : remain;
 		}
 
@@ -835,7 +838,10 @@ protected:
 
 		inline double GetRate(void)
 		{
-			return Rate;
+			::EnterCriticalSection(&csRateLast);
+			double rate = Rate;
+			::LeaveCriticalSection(&csRateLast);
+			return rate;
 		}
 	};
 	BitRate m_BitRate;
@@ -1155,14 +1161,12 @@ protected:
 	// チャンネル名自動生成 inline 関数
 	inline std::basic_string<TCHAR> MakeChannelName(const CBonTuner::ChData* const pChData)
 	{
-		std::basic_string<TCHAR> format;
 		long m = pChData->Frequency / 1000;
 		long k = pChData->Frequency % 1000;
 		if (k == 0)
-			format = _T("%s/%05ld%c/%s");
+			return common::TStringPrintf(_T("%s/%05ld%c/%s"), m_sSatelliteName[pChData->Satellite].c_str(), m, PolarisationChar[pChData->Polarisation], m_sModulationName[pChData->ModulationType].c_str());
 		else
-			format = _T("%s/%05ld.%03ld%c/%s");
-		return common::TStringPrintf(format.c_str(), m_sSatelliteName[pChData->Satellite].c_str(), m, PolarisationChar[pChData->Polarisation], m_sModulationName[pChData->ModulationType].c_str());
+			return common::TStringPrintf(_T("%s/%05ld.%03ld%c/%s"), m_sSatelliteName[pChData->Satellite].c_str(), m, k, PolarisationChar[pChData->Polarisation], m_sModulationName[pChData->ModulationType].c_str());
 	}
 };
 

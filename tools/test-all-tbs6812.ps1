@@ -33,12 +33,31 @@ foreach ($process in $firstReceiver, $secondReceiver) {
     if (!$process.WaitForExit(($Seconds + 30) * 8 * 1000)) { $process.Kill(); throw 'A receiver did not finish in time.' }
     if ($process.ExitCode -ne 0) { throw "A receiver failed; see $out" }
 }
+$expectedCaptures = ($First -split ',').Count + ($Second -split ',').Count
+$captures = @(Get-ChildItem -LiteralPath $out -Filter '*.ts' | Where-Object { $_.Name -match '^(first|second)(-\d+)?\.ts$' -and $_.LastWriteTime -ge $started })
+if ($captures.Count -ne $expectedCaptures) {
+    throw "Expected $expectedCaptures capture(s) under $out, found $($captures.Count)"
+}
 $failed = 0
-foreach ($capture in Get-ChildItem -LiteralPath $out -Filter '*-*.ts' | Where-Object { $_.Name -match '^(first|second)-' -and $_.LastWriteTime -ge $started }) {
+foreach ($capture in $captures) {
     $bytes = [IO.File]::ReadAllBytes($capture.FullName)
+    if ($bytes.Length -lt 376) {
+        Write-Output "$($capture.Name): capture too small ($($bytes.Length) bytes)"
+        $failed++
+        continue
+    }
     # From the first synchronized packet: the start of a capture is what direct switching must keep clean.
     $offset = 0
-    while ($offset + 188 -lt $bytes.Length -and !($bytes[$offset] -eq 0x47 -and $bytes[$offset + 188] -eq 0x47)) { $offset++ }
+    $foundSync = $false
+    while ($offset + 188 -lt $bytes.Length) {
+        if ($bytes[$offset] -eq 0x47 -and $bytes[$offset + 188] -eq 0x47) { $foundSync = $true; break }
+        $offset++
+    }
+    if (!$foundSync) {
+        Write-Output "$($capture.Name): no TS sync found"
+        $failed++
+        continue
+    }
     $sync = $tei = $continuity = 0
     $last = @{}
     for ($i = $offset; $i + 188 -le $bytes.Length; $i += 188) {
@@ -55,6 +74,7 @@ foreach ($capture in Get-ChildItem -LiteralPath $out -Filter '*-*.ts' | Where-Ob
     if ($sync -or $tei -or $continuity) { $failed++ }
     if ($Verifier) {
         & $Verifier --verify $capture.FullName | Select-Object -Last 1
+        if ($LASTEXITCODE -ne 0) { $failed++ }
     }
 }
 if ($failed) { throw "$failed capture(s) have errors; see $out" }

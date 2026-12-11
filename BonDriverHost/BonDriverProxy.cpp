@@ -81,22 +81,18 @@ bool WaitForPipeClient(HANDLE pipe, DWORD timeout)
 // A host whose application was terminated may still hold its tuner for a moment
 void WaitForOrphanHosts(void)
 {
-	const HANDLE orphans = ::OpenSemaphoreW(SYNCHRONIZE | SEMAPHORE_MODIFY_STATE, FALSE, ORPHAN_SEMAPHORE);
-	if (!orphans)
+	const HANDLE idle = ::OpenEventW(SYNCHRONIZE, FALSE, ORPHAN_IDLE_EVENT);
+	if (!idle)
 		return;
-	const ULONGLONG deadline = ::GetTickCount64() + ORPHAN_WAIT_MS;
-	while (::GetTickCount64() < deadline && ::WaitForSingleObject(orphans, 0) == WAIT_OBJECT_0) {
-		::ReleaseSemaphore(orphans, 1, NULL);
-		::Sleep(100);
-	}
-	::CloseHandle(orphans);
+	::WaitForSingleObject(idle, ORPHAN_WAIT_MS);
+	::CloseHandle(idle);
 }
 
 class ProxyBonDriver : public IBonDriver2 {
 public:
 	~ProxyBonDriver()
 	{
-		if (m_control != INVALID_HANDLE_VALUE) {
+		if (m_started && m_control != INVALID_HANDLE_VALUE) {
 			// Returns once the host has closed the tuner, so it can be reopened at once
 			Response response = {};
 			Call(Command::Shutdown, 0, 0, &response, nullptr);
@@ -123,9 +119,13 @@ public:
 	bool Start(void)
 	{
 		wchar_t modulePath[MAX_PATH * 4] = L"";
-		::GetModuleFileNameW(g_module, modulePath, ARRAYSIZE(modulePath));
-		const std::wstring path(modulePath);
+		const DWORD length = ::GetModuleFileNameW(g_module, modulePath, ARRAYSIZE(modulePath));
+		if (length == 0 || length >= ARRAYSIZE(modulePath))
+			return false;
+		const std::wstring path(modulePath, length);
 		const size_t separator = path.find_last_of(L'\\');
+		if (separator == std::wstring::npos)
+			return false;
 		const std::wstring hostDirectory = path.substr(0, separator) + L"\\BonDriverHost";
 		const std::wstring innerPath = hostDirectory + path.substr(separator);
 		const std::wstring executable = hostDirectory + L"\\BonDriverHost.exe";
@@ -158,6 +158,7 @@ public:
 			OutputDebugStringW(L"BonDriverProxy: the host could not load the BonDriver\n");
 			return false;
 		}
+		m_started = true;
 
 		m_stopReader = ::CreateEventW(NULL, TRUE, FALSE, NULL);
 		// A reference of its own keeps this code loaded for as long as the thread runs
@@ -185,9 +186,8 @@ public:
 	void CloseTuner(void) override
 	{
 		// Frees the queue first: the host finishes its current frame before it stops
-		DiscardQueuedFrames();
 		Response response = {};
-		Call(Command::CloseTuner, 0, 0, &response, nullptr);
+		Call(Command::CloseTuner, 0, 0, &response, nullptr, true);
 		m_opened = false;
 		DiscardQueuedFrames();
 		m_changed.notify_all();
@@ -195,9 +195,8 @@ public:
 
 	const BOOL SetChannel(const BYTE bCh) override
 	{
-		DiscardQueuedFrames();
 		Response response = {};
-		return Call(Command::SetChannelByte, bCh, 0, &response, nullptr) && response.value;
+		return Call(Command::SetChannelByte, bCh, 0, &response, nullptr, true) && response.value;
 	}
 
 	const float GetSignalLevel(void) override
@@ -259,9 +258,8 @@ public:
 
 	void PurgeTsStream(void) override
 	{
-		DiscardQueuedFrames();
 		Response response = {};
-		Call(Command::PurgeTsStream, 0, 0, &response, nullptr);
+		Call(Command::PurgeTsStream, 0, 0, &response, nullptr, true);
 	}
 
 	void Release(void) override
@@ -303,9 +301,8 @@ public:
 
 	const BOOL SetChannel(const DWORD dwSpace, const DWORD dwChannel) override
 	{
-		DiscardQueuedFrames();
 		Response response = {};
-		return Call(Command::SetChannel, dwSpace, dwChannel, &response, nullptr) && response.value;
+		return Call(Command::SetChannel, dwSpace, dwChannel, &response, nullptr, true) && response.value;
 	}
 
 	const DWORD GetCurSpace(void) override
@@ -321,9 +318,11 @@ public:
 	}
 
 private:
-	bool Call(Command command, uint32_t arg1, uint32_t arg2, Response * response, std::wstring * text)
+	bool Call(Command command, uint32_t arg1, uint32_t arg2, Response * response, std::wstring * text, bool discardFirst = false)
 	{
 		std::lock_guard<std::mutex> lock(m_callLock);
+		if (discardFirst)
+			DiscardQueuedFrames();
 		const Request request = { command, arg1, arg2, m_generation.load() };
 		if (!PipeWrite(m_control, &request, sizeof(request), NULL)
 			|| !PipeRead(m_control, response, sizeof(*response), NULL)) {
@@ -430,6 +429,7 @@ private:
 	std::vector<BYTE> m_lastFrame;
 	std::atomic<uint32_t> m_generation{ 0 };
 	std::atomic<bool> m_opened{ false };
+	bool m_started = false;
 	bool m_hostGone = false;
 	bool m_stopping = false;
 };

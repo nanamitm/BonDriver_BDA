@@ -29,14 +29,83 @@ HANDLE OpenPipe(const wchar_t * name)
 		FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION, NULL);
 }
 
+class OrphanTracker {
+public:
+	OrphanTracker()
+		: m_mutex(::CreateMutexW(NULL, FALSE, ORPHAN_MUTEX)),
+		m_idleEvent(::CreateEventW(NULL, TRUE, TRUE, ORPHAN_IDLE_EVENT)),
+		m_mapping(::CreateFileMappingW(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, 0, sizeof(LONG), ORPHAN_COUNT_MAP))
+	{
+		if (m_mapping)
+			m_count = static_cast<LONG *>(::MapViewOfFile(m_mapping, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(LONG)));
+	}
+
+	~OrphanTracker()
+	{
+		if (m_entered)
+			Leave();
+		if (m_count)
+			::UnmapViewOfFile(m_count);
+		if (m_mapping)
+			::CloseHandle(m_mapping);
+		if (m_idleEvent)
+			::CloseHandle(m_idleEvent);
+		if (m_mutex)
+			::CloseHandle(m_mutex);
+	}
+
+	void Enter()
+	{
+		if (m_entered || !m_mutex || !m_idleEvent || !m_count)
+			return;
+		const DWORD waited = ::WaitForSingleObject(m_mutex, 5000);
+		if (waited == WAIT_OBJECT_0 || waited == WAIT_ABANDONED) {
+			++(*m_count);
+			::ResetEvent(m_idleEvent);
+			m_entered = true;
+			::ReleaseMutex(m_mutex);
+		}
+	}
+
+	void Leave()
+	{
+		if (!m_entered || !m_mutex || !m_idleEvent || !m_count)
+			return;
+		const DWORD waited = ::WaitForSingleObject(m_mutex, 5000);
+		if (waited == WAIT_OBJECT_0 || waited == WAIT_ABANDONED) {
+			if (*m_count > 0)
+				--(*m_count);
+			if (*m_count == 0)
+				::SetEvent(m_idleEvent);
+			m_entered = false;
+			::ReleaseMutex(m_mutex);
+		}
+	}
+
+private:
+	HANDLE m_mutex = NULL;
+	HANDLE m_idleEvent = NULL;
+	HANDLE m_mapping = NULL;
+	LONG * m_count = nullptr;
+	bool m_entered = false;
+};
+
 class Host {
 public:
-	Host(HANDLE control, HANDLE data)
-		: m_control(control), m_data(data),
+	Host(HANDLE control, HANDLE data, HANDLE shutdownEvent)
+		: m_control(control), m_data(data), m_shutdown(shutdownEvent),
 		m_stopStream(::CreateEventW(NULL, TRUE, FALSE, NULL)),
-		m_abortWrite(::CreateEventW(NULL, TRUE, FALSE, NULL)),
-		m_orphans(::CreateSemaphoreW(NULL, 0, ORPHAN_SEMAPHORE_MAX, ORPHAN_SEMAPHORE))
+		m_abortWrite(::CreateEventW(NULL, TRUE, FALSE, NULL))
 	{
+	}
+
+	~Host()
+	{
+		Cleanup();
+		if (m_stopStream)
+			::CloseHandle(m_stopStream);
+		if (m_abortWrite)
+			::CloseHandle(m_abortWrite);
 	}
 
 	bool Load(const wchar_t * path)
@@ -56,7 +125,7 @@ public:
 	{
 		Request request;
 		bool clientLost = true;
-		while (PipeRead(m_control, &request, sizeof(request), NULL)) {
+		while (PipeRead(m_control, &request, sizeof(request), m_shutdown)) {
 			if (request.command == Command::Shutdown) {
 				clientLost = false;
 				break;
@@ -66,11 +135,26 @@ public:
 		}
 
 		// Announced before the tuner is closed, so a new open waits for the tuner
-		if (clientLost && m_orphans)
-			::ReleaseSemaphore(m_orphans, 1, NULL);
+		if (clientLost)
+			m_orphans.Enter();
 
+		Cleanup();
+
+		if (clientLost)
+			m_orphans.Leave();
+		else {
+			// The client waits for this reply, after which the tuner is free for it
+			const Response response = {};
+			PipeWrite(m_control, &response, sizeof(response), m_shutdown);
+		}
+	}
+
+private:
+	void Cleanup()
+	{
 		// The pipe is not used again, and a full client queue must not hold up the close
-		::SetEvent(m_abortWrite);
+		if (m_abortWrite)
+			::SetEvent(m_abortWrite);
 		StopStream();
 		if (m_driver) {
 			m_driver->CloseTuner();
@@ -82,24 +166,18 @@ public:
 			::FreeLibrary(m_module);
 			m_module = NULL;
 		}
-
-		if (clientLost && m_orphans)
-			::WaitForSingleObject(m_orphans, 1000);
-		else if (!clientLost) {
-			// The client waits for this reply, after which the tuner is free for it
-			const Response response = {};
-			PipeWrite(m_control, &response, sizeof(response), NULL);
-		}
 	}
 
-private:
 	bool Handle(const Request & request)
 	{
 		Response response = {};
 		response.stringChars = NULL_STRING;
 		const wchar_t * text = nullptr;
 
-		m_generation = request.generation;
+		const bool deferGeneration =
+			request.command == Command::PurgeTsStream || request.command == Command::CloseTuner;
+		if (!deferGeneration)
+			m_generation = request.generation;
 
 		switch (request.command) {
 		case Command::OpenTuner:
@@ -146,14 +224,17 @@ private:
 			return false;
 		}
 
+		if (deferGeneration)
+			m_generation = request.generation;
+
 		if (text) {
 			const size_t length = ::wcslen(text);
 			response.stringChars = static_cast<uint32_t>(length < MAX_STRING_CHARS ? length : MAX_STRING_CHARS);
 		}
-		if (!PipeWrite(m_control, &response, sizeof(response), NULL))
+		if (!PipeWrite(m_control, &response, sizeof(response), m_shutdown))
 			return false;
 		if (text && response.stringChars > 0)
-			return PipeWrite(m_control, text, response.stringChars * sizeof(wchar_t), NULL);
+			return PipeWrite(m_control, text, response.stringChars * sizeof(wchar_t), m_shutdown);
 		return true;
 	}
 
@@ -210,9 +291,10 @@ private:
 
 	HANDLE m_control;
 	HANDLE m_data;
+	HANDLE m_shutdown;
 	HANDLE m_stopStream;
 	HANDLE m_abortWrite;
-	HANDLE m_orphans;
+	OrphanTracker m_orphans;
 	HANDLE m_streamThread = NULL;
 	HMODULE m_module = NULL;
 	IBonDriver * m_driver = nullptr;
@@ -222,19 +304,23 @@ private:
 
 HANDLE g_controlPipe = NULL;
 HANDLE g_serveThread = NULL;
+HANDLE g_shutdownEvent = NULL;
 
 struct ServeContext {
 	const wchar_t * path;
 	HANDLE control;
 	HANDLE data;
+	HANDLE shutdownEvent;
 };
 
 DWORD WINAPI ServeThread(LPVOID parameter)
 {
 	const auto * context = static_cast<const ServeContext *>(parameter);
-	Host host(context->control, context->data);
+	Host host(context->control, context->data, context->shutdownEvent);
 	const Hello hello = { host.Load(context->path) ? 1u : 0u };
-	if (PipeWrite(context->control, &hello, sizeof(hello), NULL) && hello.ok)
+	if (::WaitForSingleObject(context->shutdownEvent, 0) == WAIT_TIMEOUT
+		&& PipeWrite(context->control, &hello, sizeof(hello), context->shutdownEvent)
+		&& hello.ok)
 		host.Serve();
 	return 0;
 }
@@ -247,6 +333,8 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
 		return TRUE;
 	case WM_ENDSESSION:
 		if (wParam) {
+			if (g_shutdownEvent)
+				::SetEvent(g_shutdownEvent);
 			::CancelIoEx(g_controlPipe, NULL);
 			::WaitForSingleObject(g_serveThread, INFINITE);
 		}
@@ -267,11 +355,17 @@ int Serve(HINSTANCE instance, const wchar_t * path, const wchar_t * controlName,
 	if (data == INVALID_HANDLE_VALUE)
 		return 3;
 
-	ServeContext context = { path, control, data };
+	g_shutdownEvent = ::CreateEventW(NULL, TRUE, FALSE, NULL);
+	if (!g_shutdownEvent)
+		return 4;
+	ServeContext context = { path, control, data, g_shutdownEvent };
 	g_controlPipe = control;
 	g_serveThread = ::CreateThread(NULL, 0, ServeThread, &context, CREATE_SUSPENDED, NULL);
-	if (!g_serveThread)
+	if (!g_serveThread) {
+		::CloseHandle(g_shutdownEvent);
+		g_shutdownEvent = NULL;
 		return 4;
+	}
 
 	// A hidden top-level window: message-only windows do not get WM_ENDSESSION
 	WNDCLASSW windowClass = {};
@@ -295,6 +389,10 @@ int Serve(HINSTANCE instance, const wchar_t * path, const wchar_t * controlName,
 	}
 	if (window)
 		::DestroyWindow(window);
+	if (g_shutdownEvent) {
+		::CloseHandle(g_shutdownEvent);
+		g_shutdownEvent = NULL;
+	}
 	return 0;
 }
 
@@ -313,11 +411,16 @@ bool StartDetached(const std::wstring & executable, std::wstring commandLine, co
 int Detach(const wchar_t * path, const wchar_t * controlName, const wchar_t * dataName)
 {
 	wchar_t executable[MAX_PATH * 4] = L"";
-	::GetModuleFileNameW(NULL, executable, ARRAYSIZE(executable));
+	const DWORD length = ::GetModuleFileNameW(NULL, executable, ARRAYSIZE(executable));
+	if (length == 0 || length >= ARRAYSIZE(executable))
+		return 5;
 	std::wstring commandLine = std::wstring(L"\"") + executable + L"\" --serve \"" + path + L"\" \"" + controlName + L"\" \"" + dataName + L"\"";
 
-	std::wstring directory(executable);
-	directory.resize(directory.find_last_of(L'\\'));
+	std::wstring directory(executable, length);
+	const size_t separator = directory.find_last_of(L'\\');
+	if (separator == std::wstring::npos)
+		return 5;
+	directory.resize((separator == 2 && directory[1] == L':') ? separator + 1 : separator);
 
 	PROCESS_INFORMATION process = {};
 	if (!StartDetached(executable, commandLine, directory.c_str(), &process))

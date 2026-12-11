@@ -20,6 +20,35 @@ int wmain(int argc, wchar_t** argv) {
         std::wcerr << L"Usage: bon-driver-probe DLL channel-name seconds output-file [--expect-initial-no-lock]\n";
         return 2;
     }
+    int seconds = 0;
+    try {
+        size_t parsed = 0;
+        const std::wstring secondsArg(argv[3]);
+        seconds = std::stoi(secondsArg, &parsed);
+        if (parsed != secondsArg.size() || seconds <= 0) {
+            std::wcerr << L"Invalid seconds argument: " << secondsArg << L"\n";
+            return 2;
+        }
+    } catch (const std::exception&) {
+        std::wcerr << L"Invalid seconds argument: " << argv[3] << L"\n";
+        return 2;
+    }
+    std::vector<std::wstring> requested;
+    {
+        const std::wstring names(argv[2]);
+        size_t offset = 0;
+        for (;;) {
+            const auto comma = names.find(L',', offset);
+            const auto token = names.substr(offset, comma == names.npos ? comma : comma - offset);
+            if (token.empty()) {
+                std::wcerr << L"Channel list must not contain empty entries\n";
+                return 2;
+            }
+            requested.push_back(token);
+            if (comma == names.npos) break;
+            offset = comma + 1;
+        }
+    }
     const auto dll = std::filesystem::absolute(argv[1]);
     const auto outputPath = std::filesystem::absolute(argv[4]);
     SetDllDirectoryW(dll.parent_path().c_str());
@@ -34,9 +63,7 @@ int wmain(int argc, wchar_t** argv) {
     const bool opened = driver->OpenTuner() != FALSE;
     std::cout << "open_ok=" << opened << " open_ms=" << elapsed(start) << std::endl;
     if (!opened) { driver->Release(); FreeLibrary(module); return 6; }
-    std::vector<std::wstring> requested;
-    std::wstring names(argv[2]); size_t offset=0;
-    do { const auto comma=names.find(L',',offset); requested.push_back(names.substr(offset,comma==names.npos?comma:comma-offset)); if(comma==names.npos) break; offset=comma+1; } while(offset<names.size());
+
     bool success=true;
     for(size_t round=0;round<requested.size();++round) {
         DWORD space=~0UL,channel=~0UL;
@@ -58,7 +85,7 @@ int wmain(int argc, wchar_t** argv) {
         if(requested.size()>1) capturePath=outputPath.parent_path()/(outputPath.stem().wstring()+L"-"+std::to_wstring(round+1)+outputPath.extension().wstring());
         std::ofstream output(capturePath,std::ios::binary);
         if(!output) { success=false; break; }
-        const auto deadline=Clock::now()+std::chrono::seconds(std::stoi(argv[3]));
+        const auto deadline=Clock::now()+std::chrono::seconds(seconds);
         unsigned long long total=0,nonFF=0;
         auto lastData=Clock::now(),windowStart=lastData;
         unsigned long long windowBytes=0;

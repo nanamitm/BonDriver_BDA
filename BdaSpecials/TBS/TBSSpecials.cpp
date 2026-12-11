@@ -31,7 +31,7 @@ HMODULE CTBSSpecials::m_hMySelf = NULL;
 // DllMain
 /////////////////////////////////////////////
 
-BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID /*lpReserved*/)
+BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserved)
 {
 	switch (ul_reason_for_call) {
 	case DLL_PROCESS_ATTACH:
@@ -43,8 +43,10 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID /*lpRese
 		break;
 
 	case DLL_PROCESS_DETACH:
-		// デバッグログファイルのクローズ
-		CloseDebugLog();
+		if (lpReserved == NULL) {
+			// デバッグログファイルのクローズ
+			CloseDebugLog();
+		}
 		break;
 	}
 	return TRUE;
@@ -150,7 +152,8 @@ const HRESULT CTBSSpecials::Set22KHz(long nTone)
 
 	HRESULT hr;
 	DWORD TypeSupport = 0;
-	if ((hr = m_pPropsetTunerPin->QuerySupported(KSPROPSETID_BdaTunerExtensionProperties, KSPROPERTY_BDA_DISEQC_MESSAGE, &TypeSupport)) != S_OK) {
+	if (FAILED(hr = m_pPropsetTunerPin->QuerySupported(KSPROPSETID_BdaTunerExtensionProperties, KSPROPERTY_BDA_DISEQC_MESSAGE, &TypeSupport)) ||
+		!(TypeSupport & KSPROPERTY_SUPPORT_GET)) {
 		OutputDebug(L"Set22KHz: KSPROPERTY_BDA_DISEQC_MESSAGE is not supported.\n");
 		m_bSet22KHz = FALSE;
 		return E_NOINTERFACE;
@@ -184,7 +187,8 @@ const HRESULT CTBSSpecials::SetTSid(long TSID) // add 20190715 by Davin zhang TB
 
 	HRESULT hr;
 	DWORD TypeSupport = 0;
-	if ((hr = m_pPropsetTunerPin->QuerySupported(KSPROPSETID_BdaTunerExtensionProperties, KSPROPERTY_BDA_SETTSID, &TypeSupport)) != S_OK) {
+	if (FAILED(hr = m_pPropsetTunerPin->QuerySupported(KSPROPSETID_BdaTunerExtensionProperties, KSPROPERTY_BDA_SETTSID, &TypeSupport)) ||
+		!(TypeSupport & KSPROPERTY_SUPPORT_SET)) {
 		OutputDebug(L"SetTSID: KSPROPERTY_BDA_SETTSID is not supported.\n");
 		m_bSetTSID = FALSE;
 		return E_NOINTERFACE;
@@ -236,7 +240,8 @@ const HRESULT CTBSSpecials::SetLNBPower(bool bActive)
 
 	HRESULT hr;
 	DWORD TypeSupport = 0;
-	if ((hr = m_pPropsetTunerPin->QuerySupported(KSPROPSETID_BdaTunerExtensionProperties, KSPROPERTY_BDA_DISEQC_MESSAGE, &TypeSupport)) != S_OK) {
+	if (FAILED(hr = m_pPropsetTunerPin->QuerySupported(KSPROPSETID_BdaTunerExtensionProperties, KSPROPERTY_BDA_DISEQC_MESSAGE, &TypeSupport)) ||
+		!(TypeSupport & KSPROPERTY_SUPPORT_GET)) {
 		OutputDebug(L"SetLNBPower: KSPROPERTY_BDA_DISEQC_MESSAGE is not supported.\n");
 		m_bLNBPowerON = FALSE;
 		return E_NOINTERFACE;

@@ -79,11 +79,13 @@ void TestForwarding(Factory factory)
     CHECK(driver2 != nullptr);
     if (!driver2) return;
 
-    CHECK(std::wstring(driver2->GetTunerName()) == L"Mock tuner");
-    CHECK(std::wstring(driver2->EnumTuningSpace(0)) == L"UHF");
+    const auto * tunerName = driver2->GetTunerName();
+    CHECK(tunerName != nullptr && std::wstring(tunerName) == L"Mock tuner");
+    const auto * spaceName = driver2->EnumTuningSpace(0);
+    CHECK(spaceName != nullptr && std::wstring(spaceName) == L"UHF");
     CHECK(driver2->EnumTuningSpace(1) == nullptr);
     const auto * name = driver2->EnumChannelName(0, 1);
-    CHECK(std::wstring(name) == L"Channel1");
+    CHECK(name != nullptr && std::wstring(name) == L"Channel1");
     CHECK(driver2->EnumChannelName(0, 1) == name);
     CHECK(driver2->EnumChannelName(0, 2) == nullptr);
 
@@ -177,9 +179,18 @@ void CheckClosedAndReopen(Factory factory)
         const auto lines = ReadLog();
         CHECK(Contains(lines, "close"));
         CHECK(!Contains(lines, "open_busy"));
+        CHECK(WaitForRelease());
         driver->Release();
     }
-    CHECK(WaitForRelease());
+    const ULONGLONG deadline = GetTickCount64() + 5000;
+    size_t releaseCount = 0;
+    while (GetTickCount64() < deadline) {
+        const auto lines = ReadLog();
+        releaseCount = static_cast<size_t>(std::count(lines.begin(), lines.end(), "release"));
+        if (releaseCount >= 2) break;
+        Sleep(20);
+    }
+    CHECK(releaseCount >= 2);
 }
 
 void TestTerminate(Factory factory)
@@ -187,6 +198,9 @@ void TestTerminate(Factory factory)
     NewLog(L"terminate.log");
     const auto client = StartClient();
     TerminateProcess(client.hProcess, 1);
+    WaitForSingleObject(client.hProcess, 5000);
+    CloseHandle(client.hThread);
+    CloseHandle(client.hProcess);
     CheckClosedAndReopen(factory);
 }
 
@@ -196,6 +210,9 @@ void TestProcessTreeKill(Factory factory)
     const auto client = StartClient();
     const std::string command = "taskkill /F /T /PID " + std::to_string(client.dwProcessId) + " >nul";
     CHECK(std::system(command.c_str()) == 0);
+    WaitForSingleObject(client.hProcess, 5000);
+    CloseHandle(client.hThread);
+    CloseHandle(client.hProcess);
     CheckClosedAndReopen(factory);
 }
 
@@ -206,8 +223,11 @@ void TestJobKill(Factory factory)
     JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits = {};
     limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_BREAKAWAY_OK;
     SetInformationJobObject(job, JobObjectExtendedLimitInformation, &limits, sizeof(limits));
-    StartClient(job);
+    const auto client = StartClient(job);
     CloseHandle(job);
+    WaitForSingleObject(client.hProcess, 5000);
+    CloseHandle(client.hThread);
+    CloseHandle(client.hProcess);
     CheckClosedAndReopen(factory);
 }
 

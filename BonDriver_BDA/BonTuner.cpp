@@ -66,12 +66,20 @@ void CBonTuner::Init(HMODULE hModule)
 }
 
 // 静的変数の解放
-void CBonTuner::Finalize(void)
+void CBonTuner::Finalize(BOOL bProcessTerminating)
 {
-	// 未解放のインスタンスが残っていれば解放
-	for (auto it = st_InstanceList.begin(); it != st_InstanceList.end();) {
-		SAFE_RELEASE(*it);
-		it = st_InstanceList.erase(it);
+	if (bProcessTerminating) {
+		// プロセス終了時はOSがリソースを回収するため、ローダーロック下での破棄を行わない
+		return;
+	}
+
+	// DLL_PROCESS_DETACH のローダーロック下でスレッド終了待ちを行うとデッドロックするため
+	// 未解放インスタンスが残っている場合は警告ログのみ出力する
+	::EnterCriticalSection(&CBonTuner::st_LockInstanceList);
+	size_t remainCount = st_InstanceList.size();
+	::LeaveCriticalSection(&CBonTuner::st_LockInstanceList);
+	if (remainCount > 0) {
+		OutputDebug(L"Finalize: %zu unreleased CBonTuner instance(s) detected on DLL_PROCESS_DETACH.\n", remainCount);
 	}
 
 	::DeleteCriticalSection(&CBonTuner::st_LockInstanceList);
@@ -136,8 +144,10 @@ CBonTuner::CBonTuner()
 	m_sIniFilePath(L""),
 	m_hOnStreamEvent(NULL),
 	m_hOnDecodeEvent(NULL),
+	m_hCloseEvent(NULL),
 	m_LastBuff(NULL),
 	m_bRecvStarted(FALSE),
+	m_hProcess(NULL),
 	m_hStreamThread(NULL),
 	m_bIsSetStreamThread(FALSE),
 	m_hSemaphore(NULL),
@@ -171,6 +181,11 @@ CBonTuner::CBonTuner()
 
 	HANDLE h = ::GetCurrentProcess();
 	::DuplicateHandle(h, h, h, &m_hProcess, 0, FALSE, DUPLICATE_SAME_ACCESS);
+
+	// TS受信イベント・Decodeイベント・クローズ通知イベント作成
+	m_hOnStreamEvent = ::CreateEvent(NULL, FALSE, FALSE, NULL);
+	m_hOnDecodeEvent = ::CreateEvent(NULL, FALSE, FALSE, NULL);
+	m_hCloseEvent = ::CreateEvent(NULL, TRUE, TRUE, NULL);
 
 	ReadIniFile();
 
@@ -210,6 +225,10 @@ CBonTuner::~CBonTuner()
 		SAFE_CLOSE_HANDLE(m_aCOMProc.hThread);
 	}
 
+	SAFE_DELETE(m_LastBuff);
+	SAFE_CLOSE_HANDLE(m_hCloseEvent);
+	SAFE_CLOSE_HANDLE(m_hOnDecodeEvent);
+	SAFE_CLOSE_HANDLE(m_hOnStreamEvent);
 	SAFE_CLOSE_HANDLE(m_hStreamThread);
 	SAFE_CLOSE_HANDLE(m_hProcess);
 
@@ -320,11 +339,15 @@ const BOOL CBonTuner::_OpenTuner(void)
 			hr = LoadTunerSignalStatisticsDemodNode();
 		}
 
-		// TS受信イベント作成
-		m_hOnStreamEvent = ::CreateEvent(NULL, FALSE, FALSE, NULL);
-
-		// Decodeイベント作成
-		m_hOnDecodeEvent = ::CreateEvent(NULL, FALSE, FALSE, NULL);
+		// イベント状態リセット
+		if (m_hOnStreamEvent)
+			::ResetEvent(m_hOnStreamEvent);
+		if (m_hOnDecodeEvent)
+			::ResetEvent(m_hOnDecodeEvent);
+		if (m_hCloseEvent)
+			::ResetEvent(m_hCloseEvent);
+		if (m_aDecodeProc.hTerminateRequest)
+			::ResetEvent(m_aDecodeProc.hTerminateRequest);
 
 		// Decode処理専用スレッド起動
 		m_aDecodeProc.hThread = ::CreateThread(NULL, 0, CBonTuner::DecodeProcThread, this, 0, NULL);
@@ -372,17 +395,17 @@ void CBonTuner::CloseTuner(void)
 	return;
 }
 
-void CBonTuner::_CloseTuner(void)
+void CBonTuner::_CloseTuner(BOOL bReOpen)
 {
 	m_bOpened = FALSE;
 
 	PowerSetOnClosing();
 
-	// グラフ停止
-	StopGraph();
-
 	// コールバック関数停止
 	StopRecv();
+
+	// グラフ停止
+	StopGraph();
 
 	// Decode処理専用スレッド終了
 	if (m_aDecodeProc.hThread) {
@@ -391,15 +414,16 @@ void CBonTuner::_CloseTuner(void)
 		SAFE_CLOSE_HANDLE(m_aDecodeProc.hThread);
 	}
 
-	// Decodeイベント開放
-	SAFE_CLOSE_HANDLE(m_hOnDecodeEvent);
+	// イベントリセット（WaitTsStream待機中のハンドル破棄を避けるためクローズはデストラクタで行う）
+	if (m_hOnDecodeEvent)
+		::ResetEvent(m_hOnDecodeEvent);
+	if (m_hOnStreamEvent)
+		::ResetEvent(m_hOnStreamEvent);
+	if (!bReOpen && m_hCloseEvent)
+		::SetEvent(m_hCloseEvent);
 
-	// TS受信イベント解放
-	SAFE_CLOSE_HANDLE(m_hOnStreamEvent);
-
-	// バッファ解放
+	// バッファ解放（m_LastBuffはGetTsStream側で参照中の可能性があるためここではdeleteしない）
 	PurgeTsStream();
-	SAFE_DELETE(m_LastBuff);
 
 	// チューナの信号状態取得用インターフェース解放
 	UnloadTunerSignalStatistics();
@@ -503,15 +527,19 @@ const float CBonTuner::_GetSignalLevel(void)
 
 const DWORD CBonTuner::WaitTsStream(const DWORD dwTimeOut)
 {
-	if( m_hOnDecodeEvent == NULL ){
+	if (m_hOnDecodeEvent == NULL || m_hCloseEvent == NULL) {
 		return WAIT_ABANDONED;
 	}
 
+	HANDLE hEvents[2] = { m_hCloseEvent, m_hOnDecodeEvent };
 	DWORD dwRet;
 	if (m_nWaitTsSleep) {
 		// WaitTsSleep が指定されている場合
-		dwRet = ::WaitForSingleObject(m_hOnDecodeEvent, 0);
-		// イベントがシグナル状態でなければ指定時間待機する
+		dwRet = ::WaitForMultipleObjects(2, hEvents, FALSE, 0);
+		if (dwRet == WAIT_OBJECT_0)
+			return WAIT_ABANDONED;
+		if (dwRet == WAIT_OBJECT_0 + 1)
+			return WAIT_OBJECT_0;
 		if (dwRet != WAIT_TIMEOUT)
 			return dwRet;
 
@@ -519,7 +547,11 @@ const DWORD CBonTuner::WaitTsStream(const DWORD dwTimeOut)
 	}
 
 	// イベントがシグナル状態になるのを待つ
-	dwRet = ::WaitForSingleObject(m_hOnDecodeEvent, (dwTimeOut)? dwTimeOut : INFINITE);
+	dwRet = ::WaitForMultipleObjects(2, hEvents, FALSE, (dwTimeOut) ? dwTimeOut : INFINITE);
+	if (dwRet == WAIT_OBJECT_0)
+		return WAIT_ABANDONED;
+	if (dwRet == WAIT_OBJECT_0 + 1)
+		return WAIT_OBJECT_0;
 	return dwRet;
 }
 
@@ -847,7 +879,8 @@ DWORD WINAPI CBonTuner::COMProcThread(LPVOID lpParameter)
 	OutputDebug(L"COMProcThread: Thread created.\n");
 
 	// COM初期化
-	hr = ::CoInitializeEx(NULL, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE | COINIT_SPEED_OVER_MEMORY);
+	const HRESULT hrCoInit = ::CoInitializeEx(NULL, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE | COINIT_SPEED_OVER_MEMORY);
+	hr = hrCoInit;
 
 	HANDLE h[2] = {
 		pCOMProc->hTerminateRequest,
@@ -976,7 +1009,8 @@ DWORD WINAPI CBonTuner::COMProcThread(LPVOID lpParameter)
 		if (pCOMProc->CheckTick()) {
 
 			// SetChannel()失敗時のバックグランドCH切替開始
-			if (pSys->m_bBackgroundChannelLock && pSys->m_dwCurChannel == CBonTuner::CHANNEL_INVALID && pSys->m_dwTargetChannel != CBonTuner::CHANNEL_INVALID) {
+			if (!pCOMProc->bDoReLockChannel && !pCOMProc->bDoReOpenTuner &&
+				pSys->m_bBackgroundChannelLock && pSys->m_dwCurChannel == CBonTuner::CHANNEL_INVALID && pSys->m_dwTargetChannel != CBonTuner::CHANNEL_INVALID) {
 				OutputDebug(L"COMProcThread: Background retry.\n");
 				pCOMProc->SetReLockChannel();
 			}
@@ -1008,7 +1042,7 @@ DWORD WINAPI CBonTuner::COMProcThread(LPVOID lpParameter)
 			// CH切替動作試行後のOpenTuner再実行
 			if (pCOMProc->bDoReOpenTuner) {
 				// OpenTuner再実行
-				pSys->_CloseTuner();
+				pSys->_CloseTuner(TRUE);
 				if (pSys->_OpenTuner() && (!pCOMProc->CheckReOpenChannel() || pSys->_SetChannel(pCOMProc->dwReOpenSpace, pCOMProc->dwReOpenChannel))) {
 					// OpenTunerに成功し、SetChannnelに成功もしくは必要ない
 					OutputDebug(L"COMProcThread: Re-OpenTuner SUCCESS.\n");
@@ -1026,6 +1060,8 @@ DWORD WINAPI CBonTuner::COMProcThread(LPVOID lpParameter)
 				if (pSys->LockChannel(&pSys->m_LastTuningParam, FALSE)) {
 					// LockChannelに成功した
 					OutputDebug(L"COMProcThread: Re-LockChannel SUCCESS.\n");
+					pSys->m_dwCurSpace = pSys->m_dwTargetSpace;
+					pSys->m_dwCurChannel = pSys->m_dwTargetChannel;
 					pCOMProc->ResetReLockChannel();
 				}
 				else {
@@ -1053,7 +1089,8 @@ DWORD WINAPI CBonTuner::COMProcThread(LPVOID lpParameter)
 	SAFE_DELETE(pSys->m_pDSFilterEnumCapture);
 	pSys->m_UsableTunerCaptureList.clear();
 
-	::CoUninitialize();
+	if (SUCCEEDED(hrCoInit))
+		::CoUninitialize();
 	OutputDebug(L"COMProcThread: Thread terminated.\n");
 
 	return 0;
@@ -1071,7 +1108,8 @@ DWORD WINAPI CBonTuner::DecodeProcThread(LPVOID lpParameter)
 	OutputDebug(L"DecodeProcThread: Thread created.\n");
 
 	// COM初期化
-	hr = ::CoInitializeEx(NULL, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE | COINIT_SPEED_OVER_MEMORY);
+	const HRESULT hrCoInit = ::CoInitializeEx(NULL, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE | COINIT_SPEED_OVER_MEMORY);
+	hr = hrCoInit;
 
 	// IBdaSpecialsによるデコード処理が必要かどうか
 	BOOL b = FALSE;
@@ -1138,9 +1176,9 @@ DWORD WINAPI CBonTuner::DecodeProcThread(LPVOID lpParameter)
 							if (pSys->m_PacketSize == 0) {
 								// TSパケットの同期
 								size_t truncate = 0;
-								CTSMFParser::SyncPacket(pSys->m_FilterBuf.data() + rpos, pSys->m_FilterBuf.size() - rpos, &truncate, &pSys->m_PacketSize);
+								BOOL synced = CTSMFParser::SyncPacket(pSys->m_FilterBuf.data() + rpos, pSys->m_FilterBuf.size() - rpos, &truncate, &pSys->m_PacketSize);
 								rpos += truncate;
-								if (truncate == 0)
+								if (!synced && truncate == 0)
 									// TSバッファのデータサイズが小さすぎて同期できない
 									break;
 							}
@@ -1190,7 +1228,8 @@ DWORD WINAPI CBonTuner::DecodeProcThread(LPVOID lpParameter)
 		}
 	}
 
-	::CoUninitialize();
+	if (SUCCEEDED(hrCoInit))
+		::CoUninitialize();
 	OutputDebug(L"DecodeProcThread: Thread terminated.\n");
 
 	return 0;
@@ -1200,9 +1239,12 @@ int CALLBACK CBonTuner::RecvProc(void* pParam, BYTE* pbData, size_t size)
 {
 	CBonTuner* pSys = (CBonTuner*)pParam;
 
-	if (pSys->m_hStreamThread == NULL) {
-		::DuplicateHandle(pSys->m_hProcess, GetCurrentThread(), GetCurrentProcess(), &(pSys->m_hStreamThread), 0, FALSE, 2);
-		pSys->m_bIsSetStreamThread = TRUE;
+	if (pSys->m_hStreamThread == NULL && pSys->m_hProcess != NULL) {
+		HANDLE hThread = NULL;
+		if (::DuplicateHandle(pSys->m_hProcess, ::GetCurrentThread(), ::GetCurrentProcess(), &hThread, 0, FALSE, DUPLICATE_SAME_ACCESS)) {
+			pSys->m_hStreamThread = hThread;
+			pSys->m_bIsSetStreamThread = TRUE;
+		}
 	}
 
 	pSys->m_BitRate.AddRate((DWORD)size);
@@ -1683,10 +1725,16 @@ void CBonTuner::ReadIniFile(void)
 
 	// ストリームデータバッファ1個分のサイズ
 	// 188×設定数(bytes)
-	m_nBuffSize = 188 * (size_t)IniFileAccess.ReadKeyISectionData(L"BuffSize", 1024);
+	int nBuffSize = IniFileAccess.ReadKeyISectionData(L"BuffSize", 1024);
+	if (nBuffSize < 0)
+		nBuffSize = 0;
+	m_nBuffSize = 188 * (size_t)nBuffSize;
 
 	// ストリームデータバッファの最大個数
-	m_nMaxBuffCount = (size_t)IniFileAccess.ReadKeyISectionData(L"MaxBuffCount", 512);
+	int nMaxBuffCount = IniFileAccess.ReadKeyISectionData(L"MaxBuffCount", 512);
+	if (nMaxBuffCount < 1)
+		nMaxBuffCount = 1;
+	m_nMaxBuffCount = (size_t)nMaxBuffCount;
 
 	// WaitTsStream時、指定された個数分のストリームデータバッファが貯まるまで待機する
 	// チューナのCPU負荷が高いときは数値を大き目にすると効果がある場合もある
@@ -1797,8 +1845,10 @@ void CBonTuner::ReadIniFile(void)
 			// 局発周波数 (KHz)
 			// 全偏波共通での設定があれば読み込む
 			key = prefix1 + L"Oscillator";
-			m_aSatellite[satellite].Polarisation[polarisation].LowOscillator = m_aSatellite[satellite].Polarisation[polarisation].HighOscillator
-				= (long)IniFileAccess.ReadKeyISectionData(key, m_aSatellite[satellite].Polarisation[polarisation].HighOscillator);
+			if (IniFileAccess.ReadKeySSectionData(key, L"") != L"") {
+				m_aSatellite[satellite].Polarisation[polarisation].LowOscillator = m_aSatellite[satellite].Polarisation[polarisation].HighOscillator
+					= (long)IniFileAccess.ReadKeyISectionData(key, m_aSatellite[satellite].Polarisation[polarisation].HighOscillator);
+			}
 			key = prefix1 + L"HighOscillator";
 			m_aSatellite[satellite].Polarisation[polarisation].HighOscillator
 				= (long)IniFileAccess.ReadKeyISectionData(key, m_aSatellite[satellite].Polarisation[polarisation].HighOscillator);
@@ -1807,8 +1857,10 @@ void CBonTuner::ReadIniFile(void)
 				= (long)IniFileAccess.ReadKeyISectionData(key, m_aSatellite[satellite].Polarisation[polarisation].LowOscillator);
 			// 個別設定があれば上書きで読み込む
 			key = prefix2 + L"Oscillator";
-			m_aSatellite[satellite].Polarisation[polarisation].LowOscillator = m_aSatellite[satellite].Polarisation[polarisation].HighOscillator
-				= (long)IniFileAccess.ReadKeyISectionData(key, m_aSatellite[satellite].Polarisation[polarisation].HighOscillator);
+			if (IniFileAccess.ReadKeySSectionData(key, L"") != L"") {
+				m_aSatellite[satellite].Polarisation[polarisation].LowOscillator = m_aSatellite[satellite].Polarisation[polarisation].HighOscillator
+					= (long)IniFileAccess.ReadKeyISectionData(key, m_aSatellite[satellite].Polarisation[polarisation].HighOscillator);
+			}
 			key = prefix2 + L"HighOscillator";
 			m_aSatellite[satellite].Polarisation[polarisation].HighOscillator
 				= (long)IniFileAccess.ReadKeyISectionData(key, m_aSatellite[satellite].Polarisation[polarisation].HighOscillator);
@@ -2430,17 +2482,16 @@ void CBonTuner::ReadIniFile(void)
 					break;
 			}
 			std::wstring genSpace = common::WStringToUpperCase(buf2[0]);
-			unsigned int offset = common::WStringToLong(buf2[1]);
-			unsigned int count = common::WStringToLong(buf2[2]);
-			if (count < 1) {
-				count = 999;
-			}
+			long rawOffset = common::WStringToLong(buf2[1]);
+			unsigned int offset = (rawOffset < 0) ? 0U : (unsigned int)rawOffset;
+			long rawCount = common::WStringToLong(buf2[2]);
+			unsigned int count = (rawCount < 1) ? 999U : (unsigned int)rawCount;
 			unsigned int relativeTS = 0;
 			std::wstring postfix = L"/TS%d";
 			if (genSpace == L"VHF-L") {
 				Generate.Space = eChGenerateVHF_L;
 				Generate.Offset = min(offset, 3UL - 1UL);
-				Generate.Count = min(count, 3UL - offset);
+				Generate.Count = min(count, 3UL - Generate.Offset);
 				Generate.ModulationNumber = 0UL;
 				Generate.TuningFreq = 0UL;
 				Generate.NameFormat = L"%dch";
@@ -2449,7 +2500,7 @@ void CBonTuner::ReadIniFile(void)
 			else if (genSpace == L"VHF-H") {
 				Generate.Space = eChGenerateVHF_H;
 				Generate.Offset = min(offset, 9UL - 1UL);
-				Generate.Count = min(count, 9UL - offset);
+				Generate.Count = min(count, 9UL - Generate.Offset);
 				Generate.ModulationNumber = 0UL;
 				Generate.TuningFreq = 0UL;
 				Generate.NameFormat = L"%dch";
@@ -2458,7 +2509,7 @@ void CBonTuner::ReadIniFile(void)
 			else if (genSpace == L"VHF-4+") {
 				Generate.Space = eChGenerateVHF_4Plus;
 				Generate.Offset = min(offset, 4UL - 1UL);
-				Generate.Count = min(count, 4UL - offset);
+				Generate.Count = min(count, 4UL - Generate.Offset);
 				Generate.ModulationNumber = 0UL;
 				Generate.TuningFreq = 0UL;
 				Generate.NameFormat = L"%dch+";
@@ -2467,7 +2518,7 @@ void CBonTuner::ReadIniFile(void)
 			else if (genSpace == L"UHF") {
 				Generate.Space = eChGenerateUHF;
 				Generate.Offset = min(offset, 50UL - 1UL);
-				Generate.Count = min(count, 50UL - offset);
+				Generate.Count = min(count, 50UL - Generate.Offset);
 				Generate.ModulationNumber = 0UL;
 				Generate.TuningFreq = 0UL;
 				Generate.NameFormat = L"%dch";
@@ -2476,7 +2527,7 @@ void CBonTuner::ReadIniFile(void)
 			else if (genSpace == L"CATV-L") {
 				Generate.Space = eChGenerateCATV_L;
 				Generate.Offset = min(offset, 10UL - 1UL);
-				Generate.Count = min(count, 10UL - offset);
+				Generate.Count = min(count, 10UL - Generate.Offset);
 				Generate.ModulationNumber = 0UL;
 				Generate.TuningFreq = 0UL;
 				Generate.NameFormat = L"C%dch";
@@ -2485,7 +2536,7 @@ void CBonTuner::ReadIniFile(void)
 			else if (genSpace == L"CATV-22+") {
 				Generate.Space = eChGenerateCATV_22Plus;
 				Generate.Offset = min(offset, 1UL - 1UL);
-				Generate.Count = min(count, 1UL - offset);
+				Generate.Count = min(count, 1UL - Generate.Offset);
 				Generate.ModulationNumber = 0UL;
 				Generate.TuningFreq = 0UL;
 				Generate.NameFormat = L"C%dch+";
@@ -2494,7 +2545,7 @@ void CBonTuner::ReadIniFile(void)
 			else if (genSpace == L"CATV-H") {
 				Generate.Space = eChGenerateCATV_H;
 				Generate.Offset = min(offset, 41UL - 1UL);
-				Generate.Count = min(count, 41UL - offset);
+				Generate.Count = min(count, 41UL - Generate.Offset);
 				Generate.ModulationNumber = 0UL;
 				Generate.TuningFreq = 0UL;
 				Generate.NameFormat = L"C%dch";
@@ -2503,7 +2554,7 @@ void CBonTuner::ReadIniFile(void)
 			else if (genSpace == L"CATV-24+") {
 				Generate.Space = eChGenerateCATV_24Plus;
 				Generate.Offset = min(offset, 4UL - 1UL);
-				Generate.Count = min(count, 4UL - offset);
+				Generate.Count = min(count, 4UL - Generate.Offset);
 				Generate.ModulationNumber = 0UL;
 				Generate.TuningFreq = 0UL;
 				Generate.NameFormat = L"C%dch+";
@@ -2512,7 +2563,7 @@ void CBonTuner::ReadIniFile(void)
 			else if (genSpace == L"BS1") {
 				Generate.Space = eChGenerateBS1;
 				Generate.Offset = min(offset, 12UL - 1UL);
-				Generate.Count = min(count, 12UL - offset);
+				Generate.Count = min(count, 12UL - Generate.Offset);
 				Generate.ModulationNumber = 0UL;
 				Generate.SatelliteNumber = 0UL;
 				Generate.TuningFreq = 0UL;
@@ -2526,7 +2577,7 @@ void CBonTuner::ReadIniFile(void)
 			else if (genSpace == L"ND2") {
 				Generate.Space = eChGenerateND2;
 				Generate.Offset = min(offset, 12UL - 1UL);
-				Generate.Count = min(count, 12UL - offset);
+				Generate.Count = min(count, 12UL - Generate.Offset);
 				Generate.ModulationNumber = 0UL;
 				Generate.SatelliteNumber = 0UL;
 				Generate.TuningFreq = 0UL;
@@ -2539,7 +2590,7 @@ void CBonTuner::ReadIniFile(void)
 			else if (genSpace == L"JD17A") {
 				Generate.Space = eChGenerateJD17A;
 				Generate.Offset = min(offset, 12UL - 1UL);
-				Generate.Count = min(count, 12UL - offset);
+				Generate.Count = min(count, 12UL - Generate.Offset);
 				Generate.ModulationNumber = 0UL;
 				Generate.SatelliteNumber = 0UL;
 				Generate.TuningFreq = 0UL;
@@ -2549,7 +2600,7 @@ void CBonTuner::ReadIniFile(void)
 			else if (genSpace == L"JD17B") {
 				Generate.Space = eChGenerateJD17B;
 				Generate.Offset = min(offset, 16UL - 1UL);
-				Generate.Count = min(count, 16UL - offset);
+				Generate.Count = min(count, 16UL - Generate.Offset);
 				Generate.ModulationNumber = 0UL;
 				Generate.SatelliteNumber = 0UL;
 				Generate.TuningFreq = 0UL;
@@ -2559,7 +2610,7 @@ void CBonTuner::ReadIniFile(void)
 			else if (genSpace == L"JD1") {
 				Generate.Space = eChGenerateJD1;
 				Generate.Offset = min(offset, 16UL - 1UL);
-				Generate.Count = min(count, 16UL - offset);
+				Generate.Count = min(count, 16UL - Generate.Offset);
 				Generate.ModulationNumber = 0UL;
 				Generate.SatelliteNumber = 0UL;
 				Generate.TuningFreq = 0UL;
@@ -2578,7 +2629,7 @@ void CBonTuner::ReadIniFile(void)
 			else if (genSpace == L"OPTICAST-11+") {
 				Generate.Space = eChGenerateOpticast_11Plus;
 				Generate.Offset = min(offset, 2UL - 1UL);
-				Generate.Count = min(count, 2UL - offset);
+				Generate.Count = min(count, 2UL - Generate.Offset);
 				Generate.ModulationNumber = 0UL;
 				Generate.TuningFreq = 0UL;
 				Generate.NameFormat = L"H%03d+";
@@ -2587,7 +2638,7 @@ void CBonTuner::ReadIniFile(void)
 			else if (genSpace == L"OPTICAST-26+") {
 				Generate.Space = eChGenerateOpticast_26Plus;
 				Generate.Offset = min(offset, 3UL - 1UL);
-				Generate.Count = min(count, 3UL - offset);
+				Generate.Count = min(count, 3UL - Generate.Offset);
 				Generate.ModulationNumber = 0UL;
 				Generate.TuningFreq = 0UL;
 				Generate.NameFormat = L"H%03d+";
@@ -2614,11 +2665,23 @@ void CBonTuner::ReadIniFile(void)
 
 			// 変調方式番号
 			if (buf[1] != L"") {
-				Generate.ModulationNumber = common::WStringToLong(buf[1]);
+				long modNum = common::WStringToLong(buf[1]);
+				if (modNum >= 0 && modNum < (long)MAX_MODULATION) {
+					Generate.ModulationNumber = (unsigned int)modNum;
+				}
+				else {
+					OutputDebug(L"ReadIniFile: Invalid ModulationNumber (%ld) in ChannelGenerate.\n", modNum);
+				}
 			}
 			// 衛星番号
 			if (buf[2] != L"") {
-				Generate.SatelliteNumber = common::WStringToLong(buf[2]);
+				long satNum = common::WStringToLong(buf[2]);
+				if (satNum >= 0 && satNum < (long)MAX_SATELLITE) {
+					Generate.SatelliteNumber = (unsigned int)satNum;
+				}
+				else {
+					OutputDebug(L"ReadIniFile: Invalid SatelliteNumber (%ld) in ChannelGenerate.\n", satNum);
+				}
 			}
 			// 先頭チャンネル番号
 			if (buf[3] != L"") {
@@ -2917,7 +2980,7 @@ void CBonTuner::ReadIniFile(void)
 		OutputDebug(L"%s: dwNumChannel = %d.\n", section.c_str(), itSpace->second.dwNumChannel);
 
 		// CH切替動作を強制的に2度行う場合の対象CH
-		if (m_bLockTwice) {
+		if (m_bLockTwice && itSpace->second.dwNumChannel > 0) {
 			std::wstring s = IniFileAccess.ReadKeySSectionData(L"ChannelLockTwiceTarget", L"");
 			if (s != L"") {
 				while (1) {
@@ -2925,8 +2988,9 @@ void CBonTuner::ReadIniFile(void)
 					std::wstring token;
 					std::wstring::size_type pos = common::WStringSplit(&s, L',', &token);
 					if (token != L"") {
-						DWORD begin = 0;
-						DWORD end = itSpace->second.dwNumChannel - 1;
+						long maxCh = (long)(itSpace->second.dwNumChannel - 1);
+						long begin = 0;
+						long end = maxCh;
 						// さらに'-'区切りの数値に分解
 						std::wstring left;
 						std::wstring right(token);
@@ -2945,9 +3009,13 @@ void CBonTuner::ReadIniFile(void)
 								end = common::WStringToLong(right);
 							}
 						}
+						if (begin < 0)
+							begin = 0;
+						if (end > maxCh)
+							end = maxCh;
 						// 対象範囲のCHのFlagをSetする
-						for (DWORD ch = begin; ch <= end; ch++) {
-							auto itCh = itSpace->second.Channels.find(ch);
+						for (long ch = begin; ch <= end; ch++) {
+							auto itCh = itSpace->second.Channels.find((DWORD)ch);
 							if (itCh != itSpace->second.Channels.end()) {
 								itCh->second.LockTwiceTarget = TRUE;
 							}
@@ -3046,7 +3114,8 @@ void CBonTuner::PowerSetOnOpened(void)
 	}
 
 	m_hPowerSetLock = ::CreateMutexW(&saNull, FALSE, POWER_SET_LOCK_NAME);
-	if (m_hPowerSetLock && ::WaitForSingleObject(m_hPowerSetLock, POWER_SET_WAIT_MSEC) == WAIT_OBJECT_0) {
+	DWORD dwPowerWait = m_hPowerSetLock ? ::WaitForSingleObject(m_hPowerSetLock, POWER_SET_WAIT_MSEC) : WAIT_FAILED;
+	if (dwPowerWait == WAIT_OBJECT_0 || dwPowerWait == WAIT_ABANDONED) {
 		BOOL bRet = FALSE;
 		// このオブジェクトは最後に閉じたかどうか知るための単なるフラグ
 		m_hPowerSetFlag = ::CreateMutexW(&saNull, FALSE, POWER_SET_FLAG_NAME);
@@ -3078,7 +3147,8 @@ void CBonTuner::PowerSetOnClosing(void)
 		funcPowerSetActiveScheme = (DWORD (WINAPI *)(HKEY, const GUID *))::GetProcAddress(hModule, "PowerSetActiveScheme");
 
 	if (m_hPowerSetFlag) {
-		if (::WaitForSingleObject(m_hPowerSetLock, POWER_SET_WAIT_MSEC) == WAIT_OBJECT_0) {
+		DWORD dwPowerWait = ::WaitForSingleObject(m_hPowerSetLock, POWER_SET_WAIT_MSEC);
+		if (dwPowerWait == WAIT_OBJECT_0 || dwPowerWait == WAIT_ABANDONED) {
 			BOOL bRet = FALSE;
 			BOOL bLog = FALSE;
 			SAFE_CLOSE_HANDLE(m_hPowerSetFlag);
@@ -3472,8 +3542,8 @@ BOOL CBonTuner::LockChannel(const TuningParam *pTuningParam, BOOL bLockTwice)
 		CComQIPtr<IDigitalCableTuneRequest> pIDigitalCableTuneRequest(pITuneRequest);
 		if (pIDigitalCableTuneRequest) {
 			OutputDebug(L"    ->IDigitalCableTuneRequest\n");
-			// Digital Cable MinorChannel
-			pIDigitalCableTuneRequest->put_MajorChannel(pTuningParam->MinorChannel);
+			// Digital Cable MajorChannel
+			pIDigitalCableTuneRequest->put_MajorChannel(pTuningParam->MajorChannel);
 			// Digital Cable SourceID
 			pIDigitalCableTuneRequest->put_SourceID(pTuningParam->SourceID);
 		}
@@ -3576,14 +3646,16 @@ HRESULT CBonTuner::CheckAndInitTunerDependDll(IBaseFilter * pTunerDevice, std::w
 		return S_OK;
 	}
 
-	if (common::WStringToUpperCase(m_aTunerParam.sDLLBaseName) == L"AUTO") {
+	std::wstring sDllBaseName = m_aTunerParam.sDLLBaseName;
+	if (common::WStringToUpperCase(sDllBaseName) == L"AUTO") {
 		// INI ファイルで "AUTO" 指定の場合
 		BOOL found = FALSE;
 		for (unsigned int i = 0; i < sizeof aTunerSpecialData / sizeof TUNER_SPECIAL_DLL; i++) {
 			std::wstring dbGUID(aTunerSpecialData[i].sTunerGUID);
 			if ((dbGUID != L"") && (tunerGUID.find(dbGUID)) != std::wstring::npos) {
-				// この時のチューナ依存コードをチューナパラメータに変数にセットする
-				m_aTunerParam.sDLLBaseName = aTunerSpecialData[i].sDLLBaseName;
+				// この時のチューナ依存コードDLL名を使用する
+				sDllBaseName = aTunerSpecialData[i].sDLLBaseName;
+				found = TRUE;
 				break;
 			}
 		}
@@ -3605,7 +3677,7 @@ HRESULT CBonTuner::CheckAndInitTunerDependDll(IBaseFilter * pTunerDevice, std::w
 
 	// フォルダ名取得
 	std::wstring sDllName;
-	sDllName = common::WStringPrintf(L"%s%s%s.dll", szDrive, szDir, m_aTunerParam.sDLLBaseName.c_str());
+	sDllName = common::WStringPrintf(L"%s%s%s.dll", szDrive, szDir, sDllBaseName.c_str());
 
 	if ((m_hModuleTunerSpecials = ::LoadLibraryW(sDllName.c_str())) == NULL) {
 		// ロードできない場合、どうする? 
@@ -3624,7 +3696,12 @@ HRESULT CBonTuner::CheckAndInitTunerDependDll(IBaseFilter * pTunerDevice, std::w
 		return S_OK;
 	}
 
-	return (* func)(pTunerDevice, tunerGUID.c_str(), tunerFriendlyName.c_str(), m_sIniFilePath.c_str());
+	HRESULT hr = (* func)(pTunerDevice, tunerGUID.c_str(), tunerFriendlyName.c_str(), m_sIniFilePath.c_str());
+	if (FAILED(hr)) {
+		::FreeLibrary(m_hModuleTunerSpecials);
+		m_hModuleTunerSpecials = NULL;
+	}
+	return hr;
 }
 
 // チューナ固有Dllでのキャプチャデバイス確認
@@ -3821,29 +3898,31 @@ void CBonTuner::StopGraph(void)
 {
 	HRESULT hr;
 	if (m_pIMediaControl) {
-		SAFE_CLOSE_HANDLE(m_hStreamThread);
-		m_bIsSetStreamThread = FALSE;
-
 		// a workaround for WinXP SP3
 		// CBonTuner::LoadAndConnectDevice() にて動作するチューナが一つもなかったとき、
 		// m_pIMediaControl->Stop() の内部で MsDvbNp.ax が access violation を起こす。
 		// なので、Stop する必要のないときは何もしないようにする
 		OAFilterState fs;
+		BOOL bAlreadyStopped = FALSE;
 		if (FAILED(hr = m_pIMediaControl->GetState(100, &fs))) {
 			OutputDebug(L"IMediaControl::GetState failed.\n");
 		}
-		else {
-			if (fs == State_Stopped)
-				return;
+		else if (fs == State_Stopped) {
+			bAlreadyStopped = TRUE;
 		}
 
-		if (FAILED(hr = m_pIMediaControl->Pause())) {
-			OutputDebug(L"IMediaControl::Pause failed.\n");
+		if (!bAlreadyStopped) {
+			if (FAILED(hr = m_pIMediaControl->Pause())) {
+				OutputDebug(L"IMediaControl::Pause failed.\n");
+			}
+
+			if (FAILED(hr = m_pIMediaControl->Stop())) {
+				OutputDebug(L"IMediaControl::Stop failed.\n");
+			}
 		}
 
-		if (FAILED(hr = m_pIMediaControl->Stop())) {
-			OutputDebug(L"IMediaControl::Stop failed.\n");
-		}
+		SAFE_CLOSE_HANDLE(m_hStreamThread);
+		m_bIsSetStreamThread = FALSE;
 	}
 }
 
@@ -4173,7 +4252,7 @@ HRESULT CBonTuner::CreateTuningSpace(void)
 				OutputDebug(L"[CreateTuningSpace] %s is created.\n", (wchar_t *)bstrFriendlyName);
 
 				// ITuningSpace
-				pITuningSpace->put_FrequencyMapping(L"");
+				pITuningSpace->put_FrequencyMapping(_bstr_t(L""));
 				pITuningSpace->put_UniqueName(bstrUniqueName);
 				pITuningSpace->put_FriendlyName(bstrFriendlyName);
 				OutputDebug(L"  ITuningSpace is initialized.\n");
