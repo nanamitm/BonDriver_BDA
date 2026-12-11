@@ -33,7 +33,6 @@ bool FindBoard(Tuner (&tuners)[2]) {
         if(monikers->Next(1,&moniker,nullptr)!=S_OK) break;
         LPOLESTR name=nullptr;
         if(FAILED(moniker->GetDisplayName(nullptr,nullptr,&name))) continue;
-        const std::wstring rawDisplay(name);
         const auto display=Lower(name); CoTaskMemFree(name);
         CComPtr<IPropertyBag> bag; CComVariant text;
         if(FAILED(moniker->BindToStorage(nullptr,nullptr,IID_IPropertyBag,reinterpret_cast<void**>(&bag))) || FAILED(bag->Read(L"FriendlyName",&text,nullptr)) || text.vt!=VT_BSTR) continue;
@@ -46,7 +45,7 @@ bool FindBoard(Tuner (&tuners)[2]) {
         }
         if(slot<0 || (!board.empty() && BoardPath(display)!=board)) continue;
         board=BoardPath(display);
-        tuners[slot]={rawDisplay,moniker};
+        tuners[slot]={display,moniker};
     }
     return tuners[0].moniker && tuners[1].moniker;
 }
