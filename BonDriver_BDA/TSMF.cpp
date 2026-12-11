@@ -62,14 +62,14 @@ void CTSMFParser::ParseTsBuffer(BYTE * buf, size_t len, BYTE ** newBuf, size_t *
 	tempBuf.clear();
 
 	// Readバッファを処理
-	while (readBuf.size() - readBufPos > PacketSize) {
+	while (readBuf.size() - readBufPos >= (PacketSize ? PacketSize : 1)) {
 		if (PacketSize == 0) {
 			// TSパケットの同期
 			size_t truncate = 0;	// 切捨てサイズ
-			SyncPacket(readBuf.data() + readBufPos, readBuf.size() - readBufPos, &truncate, &PacketSize);
+			BOOL synced = SyncPacket(readBuf.data() + readBufPos, readBuf.size() - readBufPos, &truncate, &PacketSize);
 			// TSパケット先頭までのデータを切り捨てる
 			readBufPos += truncate;
-			if (truncate == 0)
+			if (!synced && truncate == 0)
 				// TSバッファのデータサイズが小さすぎて同期できない
 				break;
 

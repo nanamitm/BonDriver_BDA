@@ -1138,9 +1138,9 @@ DWORD WINAPI CBonTuner::DecodeProcThread(LPVOID lpParameter)
 							if (pSys->m_PacketSize == 0) {
 								// TSパケットの同期
 								size_t truncate = 0;
-								CTSMFParser::SyncPacket(pSys->m_FilterBuf.data() + rpos, pSys->m_FilterBuf.size() - rpos, &truncate, &pSys->m_PacketSize);
+								BOOL synced = CTSMFParser::SyncPacket(pSys->m_FilterBuf.data() + rpos, pSys->m_FilterBuf.size() - rpos, &truncate, &pSys->m_PacketSize);
 								rpos += truncate;
-								if (truncate == 0)
+								if (!synced && truncate == 0)
 									// TSバッファのデータサイズが小さすぎて同期できない
 									break;
 							}
