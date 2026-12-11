@@ -16,6 +16,7 @@
 #include "IBdaSpecials2.h"
 #include "IBonDriver2.h"
 #include "LockChannel.h"
+#include "ChannelName.h"
 #include "DSFilterEnum.h"
 #include "TSMF.h"
 
@@ -1161,12 +1162,7 @@ protected:
 	// ƒ`ƒƒƒ“ƒlƒ‹–¼©“®¶¬ inline ŠÖ”
 	inline std::basic_string<TCHAR> MakeChannelName(const CBonTuner::ChData* const pChData)
 	{
-		long m = pChData->Frequency / 1000;
-		long k = pChData->Frequency % 1000;
-		if (k == 0)
-			return common::TStringPrintf(_T("%s/%05ld%c/%s"), m_sSatelliteName[pChData->Satellite].c_str(), m, PolarisationChar[pChData->Polarisation], m_sModulationName[pChData->ModulationType].c_str());
-		else
-			return common::TStringPrintf(_T("%s/%05ld.%03ld%c/%s"), m_sSatelliteName[pChData->Satellite].c_str(), m, k, PolarisationChar[pChData->Polarisation], m_sModulationName[pChData->ModulationType].c_str());
+		return FormatSatelliteChannelName(m_sSatelliteName[pChData->Satellite].c_str(), pChData->Frequency, PolarisationChar[pChData->Polarisation], m_sModulationName[pChData->ModulationType].c_str());
 	}
 };
 
