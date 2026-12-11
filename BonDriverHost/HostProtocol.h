@@ -6,10 +6,11 @@
 
 namespace hostproto {
 
-// Counts the hosts that lost their client and are still closing a tuner,
-// so that a new open does not collide with them.
-constexpr const wchar_t * ORPHAN_SEMAPHORE = L"Local\\BonDriverHost.Orphans";
-constexpr LONG ORPHAN_SEMAPHORE_MAX = 1024;
+// Tracks hosts that lost their client and are still closing a tuner,
+// so that a new open waits cleanly without racing or mutating a shared semaphore.
+constexpr const wchar_t * ORPHAN_MUTEX = L"Local\\BonDriverHost.Orphans.Mutex";
+constexpr const wchar_t * ORPHAN_COUNT_MAP = L"Local\\BonDriverHost.Orphans.Count";
+constexpr const wchar_t * ORPHAN_IDLE_EVENT = L"Local\\BonDriverHost.Orphans.Idle";
 
 constexpr DWORD CONTROL_PIPE_BUFFER = 64 * 1024;
 constexpr DWORD DATA_PIPE_BUFFER = 4 * 1024 * 1024;
@@ -90,7 +91,7 @@ inline bool PipeTransfer(HANDLE pipe, bool write, void * buffer, DWORD size, HAN
 			result = false;
 			break;
 		}
-		if (!::GetOverlappedResult(pipe, &overlapped, &transferred, FALSE)) {
+		if (!::GetOverlappedResult(pipe, &overlapped, &transferred, FALSE) || transferred == 0) {
 			result = false;
 			break;
 		}
