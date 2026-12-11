@@ -10,6 +10,7 @@
 #include <iostream>
 #include <string>
 #include <thread>
+#include "../BonDriver_BDA/TunerSemaphore.h"
 #pragma comment(lib,"strmiids")
 #pragma comment(lib,"ole32")
 #pragma comment(lib,"oleaut32")
@@ -75,8 +76,7 @@ bool Read(IMoniker* moniker,BYTE* modes) {
 }
 HANDLE Claim(const Tuner& tuner) {
     if(!tuner.moniker) return nullptr;
-    auto name=tuner.display; std::replace(name.begin(),name.end(),L'\\',L'/');
-    HANDLE claim=CreateSemaphoreW(nullptr,1,1,(L"Global\\"+name).c_str());
+    HANDLE claim=CreateSemaphoreW(nullptr,1,1,tuner_semaphore::Name(tuner.display).c_str());
     if(claim && WaitForSingleObject(claim,0)==WAIT_OBJECT_0) return claim;
     if(claim) CloseHandle(claim);
     return nullptr;

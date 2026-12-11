@@ -31,6 +31,7 @@
 
 #include "CIniFileAccess.h"
 #include "WaitWithMsg.h"
+#include "TunerSemaphore.h"
 
 #pragma comment(lib, "Rpcrt4.lib")
 
@@ -4814,9 +4815,7 @@ HRESULT CBonTuner::LoadAndConnectDevice(void)
 		OutputDebug(L"[P->T] Trying tuner device=FriendlyName:%s,  GUID:%s\n", it->Tuner.FriendlyName.c_str(), it->Tuner.GUID.c_str());
 		// チューナデバイスループ
 		// 排他処理用にセマフォ用文字列を作成 ('\' -> '/')
-		std::wstring semName = it->Tuner.GUID;
-		std::replace(semName.begin(), semName.end(), L'\\', L'/');
-		semName = L"Global\\" + semName;
+		const std::wstring semName = tuner_semaphore::Name(it->Tuner.GUID);
 
 		// 排他処理
 		m_hSemaphore = ::CreateSemaphoreW(NULL, 1, 1, semName.c_str());

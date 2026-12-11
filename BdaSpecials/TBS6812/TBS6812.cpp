@@ -17,6 +17,7 @@
 #include "Cxd2857.h"
 #include "WarmStartCache.h"
 #include "SystemRouting.h"
+#include "../../BonDriver_BDA/TunerSemaphore.h"
 
 namespace {
 const GUID accessSet = {0xfaa8f3e5,0x31d4,0x4e41,{0x88,0xef,0xd9,0xeb,0x71,0x6f,0x6e,0xc9}};
@@ -548,9 +549,8 @@ bool FindBoard(BoardTuner (&tuners)[2]) {
 class TunerClaim {
     HANDLE handle_=nullptr;
 public:
-    explicit TunerClaim(std::wstring display) {
-        std::replace(display.begin(),display.end(),L'\\',L'/');
-        handle_=CreateSemaphoreW(nullptr,1,1,(L"Global\\"+display).c_str());
+    explicit TunerClaim(const std::wstring& display) {
+        handle_=CreateSemaphoreW(nullptr,1,1,tuner_semaphore::Name(display).c_str());
         if(handle_ && WaitForSingleObject(handle_,0)!=WAIT_OBJECT_0) { CloseHandle(handle_); handle_=nullptr; }
     }
     ~TunerClaim() { if(handle_) { ReleaseSemaphore(handle_,1,nullptr); CloseHandle(handle_); } }
