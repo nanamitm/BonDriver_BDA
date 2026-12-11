@@ -2628,8 +2628,7 @@ void CBonTuner::ReadIniFile(void)
 					Generate.ModulationNumber = (unsigned int)modNum;
 				}
 				else {
-					OutputDebug(L"ReadIniFile: Invalid ModulationNumber (%ld) in ChannelGenerate.
-", modNum);
+					OutputDebug(L"ReadIniFile: Invalid ModulationNumber (%ld) in ChannelGenerate.\n", modNum);
 				}
 			}
 			// ‰q¯”Ô†
@@ -2639,8 +2638,7 @@ void CBonTuner::ReadIniFile(void)
 					Generate.SatelliteNumber = (unsigned int)satNum;
 				}
 				else {
-					OutputDebug(L"ReadIniFile: Invalid SatelliteNumber (%ld) in ChannelGenerate.
-", satNum);
+					OutputDebug(L"ReadIniFile: Invalid SatelliteNumber (%ld) in ChannelGenerate.\n", satNum);
 				}
 			}
 			// æ“ªƒ`ƒƒƒ“ƒlƒ‹”Ô†
