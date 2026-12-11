@@ -4,7 +4,7 @@ param([switch]$RunHardwareTests)
 $ErrorActionPreference='Stop'
 if(!$RunHardwareTests){throw 'Use -RunHardwareTests only when TBS6812 slot 0 is free and terrestrial mode/signals are configured.'}
 $repo=Split-Path $PSScriptRoot -Parent
-$probe=Join-Path $repo 'work\bon-driver-probe-isdbt.exe'
+$probe=Join-Path $repo 'work\bon-driver-probe.exe'
 $stage=Join-Path $repo 'work\combined-stage'
 $out=Join-Path $repo 'work\combined-results'
 New-Item -ItemType Directory -Force $stage,$out | Out-Null
