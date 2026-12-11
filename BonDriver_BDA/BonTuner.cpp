@@ -976,7 +976,8 @@ DWORD WINAPI CBonTuner::COMProcThread(LPVOID lpParameter)
 		if (pCOMProc->CheckTick()) {
 
 			// SetChannel()失敗時のバックグランドCH切替開始
-			if (pSys->m_bBackgroundChannelLock && pSys->m_dwCurChannel == CBonTuner::CHANNEL_INVALID && pSys->m_dwTargetChannel != CBonTuner::CHANNEL_INVALID) {
+			if (!pCOMProc->bDoReLockChannel && !pCOMProc->bDoReOpenTuner &&
+				pSys->m_bBackgroundChannelLock && pSys->m_dwCurChannel == CBonTuner::CHANNEL_INVALID && pSys->m_dwTargetChannel != CBonTuner::CHANNEL_INVALID) {
 				OutputDebug(L"COMProcThread: Background retry.\n");
 				pCOMProc->SetReLockChannel();
 			}
@@ -1026,6 +1027,8 @@ DWORD WINAPI CBonTuner::COMProcThread(LPVOID lpParameter)
 				if (pSys->LockChannel(&pSys->m_LastTuningParam, FALSE)) {
 					// LockChannelに成功した
 					OutputDebug(L"COMProcThread: Re-LockChannel SUCCESS.\n");
+					pSys->m_dwCurSpace = pSys->m_dwTargetSpace;
+					pSys->m_dwCurChannel = pSys->m_dwTargetChannel;
 					pCOMProc->ResetReLockChannel();
 				}
 				else {
@@ -3472,8 +3475,8 @@ BOOL CBonTuner::LockChannel(const TuningParam *pTuningParam, BOOL bLockTwice)
 		CComQIPtr<IDigitalCableTuneRequest> pIDigitalCableTuneRequest(pITuneRequest);
 		if (pIDigitalCableTuneRequest) {
 			OutputDebug(L"    ->IDigitalCableTuneRequest\n");
-			// Digital Cable MinorChannel
-			pIDigitalCableTuneRequest->put_MajorChannel(pTuningParam->MinorChannel);
+			// Digital Cable MajorChannel
+			pIDigitalCableTuneRequest->put_MajorChannel(pTuningParam->MajorChannel);
 			// Digital Cable SourceID
 			pIDigitalCableTuneRequest->put_SourceID(pTuningParam->SourceID);
 		}
@@ -3576,14 +3579,16 @@ HRESULT CBonTuner::CheckAndInitTunerDependDll(IBaseFilter * pTunerDevice, std::w
 		return S_OK;
 	}
 
-	if (common::WStringToUpperCase(m_aTunerParam.sDLLBaseName) == L"AUTO") {
+	std::wstring sDllBaseName = m_aTunerParam.sDLLBaseName;
+	if (common::WStringToUpperCase(sDllBaseName) == L"AUTO") {
 		// INI ファイルで "AUTO" 指定の場合
 		BOOL found = FALSE;
 		for (unsigned int i = 0; i < sizeof aTunerSpecialData / sizeof TUNER_SPECIAL_DLL; i++) {
 			std::wstring dbGUID(aTunerSpecialData[i].sTunerGUID);
 			if ((dbGUID != L"") && (tunerGUID.find(dbGUID)) != std::wstring::npos) {
-				// この時のチューナ依存コードをチューナパラメータに変数にセットする
-				m_aTunerParam.sDLLBaseName = aTunerSpecialData[i].sDLLBaseName;
+				// この時のチューナ依存コードDLL名を使用する
+				sDllBaseName = aTunerSpecialData[i].sDLLBaseName;
+				found = TRUE;
 				break;
 			}
 		}
@@ -3605,7 +3610,7 @@ HRESULT CBonTuner::CheckAndInitTunerDependDll(IBaseFilter * pTunerDevice, std::w
 
 	// フォルダ名取得
 	std::wstring sDllName;
-	sDllName = common::WStringPrintf(L"%s%s%s.dll", szDrive, szDir, m_aTunerParam.sDLLBaseName.c_str());
+	sDllName = common::WStringPrintf(L"%s%s%s.dll", szDrive, szDir, sDllBaseName.c_str());
 
 	if ((m_hModuleTunerSpecials = ::LoadLibraryW(sDllName.c_str())) == NULL) {
 		// ロードできない場合、どうする? 
@@ -3624,7 +3629,12 @@ HRESULT CBonTuner::CheckAndInitTunerDependDll(IBaseFilter * pTunerDevice, std::w
 		return S_OK;
 	}
 
-	return (* func)(pTunerDevice, tunerGUID.c_str(), tunerFriendlyName.c_str(), m_sIniFilePath.c_str());
+	HRESULT hr = (* func)(pTunerDevice, tunerGUID.c_str(), tunerFriendlyName.c_str(), m_sIniFilePath.c_str());
+	if (FAILED(hr)) {
+		::FreeLibrary(m_hModuleTunerSpecials);
+		m_hModuleTunerSpecials = NULL;
+	}
+	return hr;
 }
 
 // チューナ固有Dllでのキャプチャデバイス確認
@@ -4173,7 +4183,7 @@ HRESULT CBonTuner::CreateTuningSpace(void)
 				OutputDebug(L"[CreateTuningSpace] %s is created.\n", (wchar_t *)bstrFriendlyName);
 
 				// ITuningSpace
-				pITuningSpace->put_FrequencyMapping(L"");
+				pITuningSpace->put_FrequencyMapping(_bstr_t(L""));
 				pITuningSpace->put_UniqueName(bstrUniqueName);
 				pITuningSpace->put_FriendlyName(bstrFriendlyName);
 				OutputDebug(L"  ITuningSpace is initialized.\n");

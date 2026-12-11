@@ -336,7 +336,7 @@ protected:
 		{
 			if (state) {
 				//³í
-				bSignalLockErr = FALSE;
+				bBitRateErr = FALSE;
 			}
 			else {
 				// ˆÙí
