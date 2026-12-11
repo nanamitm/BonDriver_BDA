@@ -119,6 +119,10 @@ const HRESULT CDVBWorldSpecials::Set22KHz(bool bActive)
 
 const HRESULT CDVBWorldSpecials::Set22KHz(long nTone)
 {
+	if (!m_hTuner) {
+		return E_NOINTERFACE;
+	}
+
 	Tuner_S_Param2 sTuneParam ;
 	ZeroMemory(&sTuneParam, sizeof(sTuneParam));
 
@@ -141,6 +145,10 @@ const HRESULT CDVBWorldSpecials::FinalizeHook(void)
 
 const HRESULT CDVBWorldSpecials::LockChannel(BYTE bySatellite, BOOL bHorizontal, unsigned long ulFrequency, BOOL bDvbS2)
 {
+	if (!m_hTuner) {
+		return E_NOINTERFACE;
+	}
+
 	Tuner_S_Param2 sTuneParam;
 	ZeroMemory(&sTuneParam, sizeof(sTuneParam));
 
@@ -168,6 +176,13 @@ const HRESULT CDVBWorldSpecials::LockChannel(BYTE bySatellite, BOOL bHorizontal,
 
 const HRESULT CDVBWorldSpecials::LockChannel(const TuningParam* pTuningParam)
 {
+	if (!m_hTuner) {
+		return E_NOINTERFACE;
+	}
+	if (!pTuningParam) {
+		return E_POINTER;
+	}
+
     Tuner_S_Param2 sTuneParam;
 	ZeroMemory(&sTuneParam, sizeof(sTuneParam));
 
@@ -184,13 +199,12 @@ const HRESULT CDVBWorldSpecials::LockChannel(const TuningParam* pTuningParam)
 		break;
 	}
 	if (pTuningParam->Antenna.LNBSwitch != -1) {
-		sTuneParam.b22k = (pTuningParam->Antenna.LNBSwitch >= pTuningParam->Frequency);
-		sTuneParam.lnb = sTuneParam.b22k ? pTuningParam->Antenna.HighOscillator : pTuningParam->Antenna.LowOscillator;
+		sTuneParam.b22k = (pTuningParam->Frequency >= pTuningParam->Antenna.LNBSwitch);
 	}
 	else {
-		sTuneParam.lnb = pTuningParam->Antenna.HighOscillator;
 		sTuneParam.b22k = !!pTuningParam->Antenna.Tone;
 	}
+	sTuneParam.lnb = sTuneParam.b22k ? pTuningParam->Antenna.HighOscillator : pTuningParam->Antenna.LowOscillator;
 	sTuneParam.Burst = DW_BURST_UNDEFINED;
 	if (pTuningParam->Antenna.DiSEqC >= 1 && pTuningParam->Antenna.DiSEqC <= 4) {
 		sTuneParam.diseqcPort = pTuningParam->Antenna.DiSEqC;
@@ -208,9 +222,9 @@ const HRESULT CDVBWorldSpecials::LockChannel(const TuningParam* pTuningParam)
 		sTuneParam.Modulation = DW_MOD_DVBS2_8PSK;
 		break;
 	default:
-		if (sTuneParam.Modulation < 21) {
+		if (pTuningParam->Modulation.Modulation < 21) {
 			sTuneParam.Modulation = DW_MOD_DVBS1_QPSK;
-		} else if (sTuneParam.Modulation < 27) {
+		} else if (pTuningParam->Modulation.Modulation < 27) {
 			sTuneParam.Modulation = DW_MOD_DVBS2_QPSK;
 		} else {
 			sTuneParam.Modulation = DW_MOD_DVBS2_8PSK;
