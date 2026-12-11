@@ -249,13 +249,18 @@ bool Cxd2857::RecoverAbandonedCable() {
     const auto wanted=system_;
     const bool foreign=Terrestrial() ? core==8 || core==0x0c || core==0x0d : core==6 || core==8;
     if(!foreign) return false;
-    if(core==0x0c || core==0x0d) { system_=core==0x0d ? DeliverySystem::ISDBS3 : DeliverySystem::ISDBS; SleepActiveCore(); }
-    else if(core==6) { system_=DeliverySystem::ISDBT; SleepActiveCore(); }
-    else {
-        system_=DeliverySystem::ISDBT;
-        Output(1); Bank(0); Set(SLVT,0x81,0xff);
-        WakeTerrestrial();
-        if(wanted!=DeliverySystem::ISDBT && wanted!=DeliverySystem::J83B) SleepActiveCore();
+    try {
+        if(core==0x0c || core==0x0d) { system_=core==0x0d ? DeliverySystem::ISDBS3 : DeliverySystem::ISDBS; SleepActiveCore(); }
+        else if(core==6) { system_=DeliverySystem::ISDBT; SleepActiveCore(); }
+        else {
+            system_=DeliverySystem::ISDBT;
+            Output(1); Bank(0); Set(SLVT,0x81,0xff);
+            WakeTerrestrial();
+            if(wanted!=DeliverySystem::ISDBT && wanted!=DeliverySystem::J83B) SleepActiveCore();
+        }
+    } catch(...) {
+        system_=wanted;
+        throw;
     }
     system_=wanted;
     if(Terrestrial()) { if(core!=8) WakeTerrestrial(); }

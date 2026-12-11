@@ -169,20 +169,41 @@ class Specials final : public IBdaSpecials2b5 {
             }
         } catch(...) { fatal_=true; throw; }
     }
+    static bool IsTerrestrialSystem(tbs6812::DeliverySystem sys) {
+        return sys==tbs6812::DeliverySystem::ISDBT || sys==tbs6812::DeliverySystem::J83B;
+    }
     uint16_t Stream(const TuningParam& p) const { return Terrestrial() ? 0 : uint16_t(p.TSID); }
-    uint32_t IF(const TuningParam& p) const {
-        if(!Terrestrial()) return tbs6812::Cxd2857::IntermediateFrequency(p.Frequency,p.Antenna.LowOscillator);
+    static uint32_t IFFor(const TuningParam& p,tbs6812::DeliverySystem sys) {
+        if(!IsTerrestrialSystem(sys)) return tbs6812::Cxd2857::IntermediateFrequency(p.Frequency,p.Antenna.LowOscillator);
         if(p.Frequency<90000 || p.Frequency>770000) throw std::runtime_error("terrestrial-side RF must be 90..770 MHz");
         return uint32_t(p.Frequency);
     }
-    bool Supported(const TuningParam* p) {
-        if(Terrestrial()) return p && p->Modulation.BandWidth==6 &&
+    uint32_t IF(const TuningParam& p) const { return IFFor(p,Terrestrial()?tbs6812::DeliverySystem::ISDBT:system_); }
+    static bool SupportedFor(const TuningParam* p,tbs6812::DeliverySystem sys) {
+        if(IsTerrestrialSystem(sys)) return p && p->Modulation.BandWidth==6 &&
             p->Polarisation<=BDA_POLARISATION_NOT_DEFINED && p->Antenna.DiSEqC<=0;
-        return p && tbs6812::Cxd2857::SupportsID(p->TSID,system_) && (p->Polarisation==BDA_POLARISATION_CIRCULAR_R || p->Polarisation==BDA_POLARISATION_CIRCULAR_L) && p->Antenna.Tone==0 && p->Antenna.DiSEqC<=0;
+        return p && tbs6812::Cxd2857::SupportsID(p->TSID,sys) && (p->Polarisation==BDA_POLARISATION_CIRCULAR_R || p->Polarisation==BDA_POLARISATION_CIRCULAR_L) && p->Antenna.Tone==0 && p->Antenna.DiSEqC<=0;
+    }
+    bool Supported(const TuningParam* p) const { return SupportedFor(p,Terrestrial()?tbs6812::DeliverySystem::ISDBT:system_); }
+    const HRESULT SetLNBPowerLocked(bool active) {
+        if(Terrestrial()) return S_OK; // Never change shared LNB supply for terrestrial reception.
+        if(!property_) return E_FAIL;
+        // Only adapter 0 owns the board's LNB supply. Slot 1 must not change it.
+        if(tunerIndex_==1) return S_OK;
+        // A temporary satellite carrier for a terrestrial request retains 13 V.
+        const bool high=lnbVoltage_==L"18" && (!requestedSystem_ || *requestedSystem_==system_);
+        BYTE request[0x94]{};
+        const DWORD value=active ? (high ? 1 : 2) : 0;
+        memcpy(request+0x0c,&value,sizeof(value));
+        return property_->Set(accessSet,0x15,nullptr,0,request,sizeof(request));
     }
     const HRESULT Error(const char* stage,const std::exception& e) { Log(std::string(stage)+": "+e.what()); return E_FAIL; }
-    void DisableTerrestrialWarmStart() {
-        if(Terrestrial() && warmStart_) {
+    void DisableUnsupportedWarmStart() {
+        if(!warmStart_) return;
+        if(routing_.direct) {
+            warmStart_=false;
+            Log("Direct switching mode does not enable experimental cached warm start; vendor preparation is required on each open");
+        } else if(Terrestrial()) {
             warmStart_=false;
             Log("Terrestrial-side cached takeover is not enabled; vendor preparation is required on each open");
         }
@@ -203,7 +224,7 @@ public:
         satelliteBootstrapFrequency_=GetPrivateProfileIntW(L"TBS6812",L"BootstrapSatelliteRFKHz",11727480,path);
         satelliteBootstrapTSID_=GetPrivateProfileIntW(L"TBS6812",L"BootstrapSatelliteTSID",0x4010,path);
         settleMs_=std::clamp<DWORD>(GetPrivateProfileIntW(L"TBS6812",L"DirectSettleMs",300,path),0,2000);
-        DisableTerrestrialWarmStart();
+        DisableUnsupportedWarmStart();
         wchar_t directory[MAX_PATH]{};
         GetPrivateProfileStringW(L"TBS6812",L"WarmStartCacheDirectory",L"",directory,MAX_PATH,path);
         cacheDirectory_=directory;
@@ -220,8 +241,13 @@ public:
             for(wchar_t c:identity_) { hash^=uint16_t(c); hash*=1099511628211ULL; }
             deviceHash_=hash;
             const auto name=L"Local\\BonDriver_TBS6812_Direct_"+std::to_wstring(hash)+L"_"+std::to_wstring(tunerIndex_);
-            claim_=CreateMutexW(nullptr,FALSE,name.c_str());
-            if(!claim_ || GetLastError()==ERROR_ALREADY_EXISTS) throw std::runtime_error("this tuner direct-control extension is already open");
+            HANDLE handle=CreateMutexW(nullptr,FALSE,name.c_str());
+            if(!handle) throw std::runtime_error("cannot create tuner direct-control mutex");
+            if(GetLastError()==ERROR_ALREADY_EXISTS) {
+                CloseHandle(handle);
+                throw std::runtime_error("this tuner direct-control extension is already open");
+            }
+            claim_=handle;
             property_=Properties(tuner_);
             DWORD support=0; HRESULT hr=property_->QuerySupported(accessSet,0x19,&support);
             if(FAILED(hr) || (support&(KSPROPERTY_SUPPORT_GET|KSPROPERTY_SUPPORT_SET))!=(KSPROPERTY_SUPPORT_GET|KSPROPERTY_SUPPORT_SET)) throw std::runtime_error("raw I2C property 0x19 is unavailable");
@@ -250,20 +276,13 @@ public:
         } catch(const std::exception& e) { fatal_=true; return Error("initialize",e); }
     }
     const HRESULT SetLNBPower(bool active) override {
-        if(Terrestrial()) return S_OK; // Never change shared LNB supply for terrestrial reception.
-        if(!property_) return E_FAIL;
-        // Only adapter 0 owns the board's LNB supply. Slot 1 must not change it.
-        if(tunerIndex_==1) return S_OK;
-        // A temporary satellite carrier for a terrestrial request retains 13 V.
-        const bool high=lnbVoltage_==L"18" && (!requestedSystem_ || *requestedSystem_==system_);
-        BYTE request[0x94]{};
-        const DWORD value=active ? (high ? 1 : 2) : 0;
-        memcpy(request+0x0c,&value,sizeof(value));
-        return property_->Set(accessSet,0x15,nullptr,0,request,sizeof(request));
+        std::lock_guard<std::mutex> guard(mutex_);
+        return SetLNBPowerLocked(active);
     }
     const HRESULT Set22KHz(bool active) override { return active?E_INVALIDARG:S_OK; }
     const HRESULT Set22KHz(long tone) override { return tone==0?S_OK:E_INVALIDARG; }
     const HRESULT SetTSid(long id) override {
+        std::lock_guard<std::mutex> guard(mutex_);
         if(Terrestrial()) return S_OK; // TSID does not select terrestrial RF.
         if(!property_ || !tbs6812::Cxd2857::SupportsID(id,system_)) return E_INVALIDARG;
         return property_->Set(accessSet,0x60,&id,sizeof(id),&id,sizeof(id));
@@ -271,18 +290,20 @@ public:
     const HRESULT LockChannel(const TuningParam* p) override {
         std::lock_guard<std::mutex> guard(mutex_);
         if(fatal_ || finalized_ || !chip_) return E_FAIL;
-        if(routing_.direct && requestedSystem_ && chip_->Adopted() && *requestedSystem_!=system_) {
-            try {
-                const auto start=std::chrono::steady_clock::now();
-                chip_->SwitchSystem(*requestedSystem_);
-                system_=*requestedSystem_;
-                Log("direct switch ms="+std::to_string(std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count())+" to system "+std::to_string(unsigned(system_)));
-            } catch(const std::exception& e) { fatal_=true; return Error("direct family switch",e); }
-        }
-        if(!Supported(p)) { Log("rejected: unsupported channel: check delivery system, 6 MHz ISDB-T bandwidth or circular satellite settings"); return E_INVALIDARG; }
+        const bool needSwitch=routing_.direct && requestedSystem_ && chip_->Adopted() && *requestedSystem_!=system_;
+        const auto targetSystem=needSwitch ? *requestedSystem_ : (Terrestrial() ? tbs6812::DeliverySystem::ISDBT : system_);
+        if(!SupportedFor(p,targetSystem)) { Log("rejected: unsupported channel: check delivery system, 6 MHz ISDB-T bandwidth or circular satellite settings"); return E_INVALIDARG; }
         try {
-            const auto frequency=IF(*p);
-            if(system_==tbs6812::DeliverySystem::ISDBS && frequency>2150000) throw std::runtime_error("ISDB-S IF must be 950..2150 MHz");
+            const auto frequency=IFFor(*p,targetSystem);
+            if(targetSystem==tbs6812::DeliverySystem::ISDBS && frequency>2150000) throw std::runtime_error("ISDB-S IF must be 950..2150 MHz");
+            if(needSwitch) {
+                try {
+                    const auto start=std::chrono::steady_clock::now();
+                    chip_->SwitchSystem(*requestedSystem_);
+                    system_=*requestedSystem_;
+                    Log("direct switch ms="+std::to_string(std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count())+" to system "+std::to_string(unsigned(system_)));
+                } catch(const std::exception& e) { fatal_=true; return Error("direct family switch",e); }
+            }
             if(!chip_->Adopted()) {
                 if(!cachePath_.empty()) {
                     const auto cached=tbs6812::ReadWarmRecord(cachePath_,deviceHash_,system_);
@@ -306,7 +327,7 @@ public:
                 }
                 bootstrap_=Cable() && cableRequested_ ? *cableRequested_ : *p;
                 if(lnbVoltage_!=L"0") {
-                    const HRESULT hr=SetLNBPower(true);
+                    const HRESULT hr=SetLNBPowerLocked(true);
                     if(FAILED(hr)) throw std::runtime_error("LNB preparation failed: "+HResult(hr));
                 }
                 bootstrapPending_=true;
@@ -316,7 +337,7 @@ public:
             const auto start=std::chrono::steady_clock::now();
             SelectCore();
             if(lnbVoltage_!=L"13") {
-                const HRESULT hr=SetLNBPower(lnbVoltage_==L"18");
+                const HRESULT hr=SetLNBPowerLocked(lnbVoltage_==L"18");
                 if(FAILED(hr)) throw std::runtime_error("LNB voltage setting failed: "+HResult(hr));
             }
             chip_->Tune(frequency,Stream(*p));
@@ -342,6 +363,10 @@ public:
             if(*selected==tbs6812::DeliverySystem::ISDBS || *selected==tbs6812::DeliverySystem::ISDBS3) {
                 if(system_!=*selected) { system_=*selected; chip_=std::make_unique<tbs6812::Cxd2857>(*bus_,unsigned(tunerIndex_),system_); }
                 return S_OK;
+            }
+            if(!SupportedFor(p,*selected) || p->Frequency<90000 || p->Frequency>770000) {
+                Log("rejected: invalid terrestrial channel parameters for direct bootstrap");
+                return E_INVALIDARG;
             }
             // The vendor driver prepares the satellite input on a satellite carrier first.
             if(system_!=tbs6812::DeliverySystem::ISDBS) { system_=tbs6812::DeliverySystem::ISDBS; chip_=std::make_unique<tbs6812::Cxd2857>(*bus_,unsigned(tunerIndex_),system_); }
@@ -382,12 +407,12 @@ public:
         try {
             // Disable the supply before checking lock so a failed vendor tune also gets cleaned up.
             if(lnbVoltage_==L"0") {
-                const HRESULT hr=SetLNBPower(false);
+                const HRESULT hr=SetLNBPowerLocked(false);
                 if(FAILED(hr)) throw std::runtime_error("LNB power-off after vendor tune failed: "+HResult(hr));
             }
             // Vendor tuning can overwrite the supply setting.
             if(lnbVoltage_==L"18" && (!requestedSystem_ || *requestedSystem_==system_)) {
-                const HRESULT hr=SetLNBPower(true);
+                const HRESULT hr=SetLNBPowerLocked(true);
                 if(FAILED(hr)) throw std::runtime_error("LNB voltage setting after vendor tune failed: "+HResult(hr));
             }
             const bool locked=chip_->Locked();
@@ -415,10 +440,13 @@ public:
                 // The vendor driver keeps working briefly after a lock; let it finish before leaving its core.
                 const auto settle=std::chrono::steady_clock::now();
                 auto stableSince=settle;
-                while(std::chrono::steady_clock::now()-settle<std::chrono::seconds(5) && std::chrono::steady_clock::now()-stableSince<std::chrono::milliseconds(1200)) {
+                bool settled=false;
+                while(std::chrono::steady_clock::now()-settle<std::chrono::seconds(5)) {
+                    if(std::chrono::steady_clock::now()-stableSince>=std::chrono::milliseconds(1200)) { settled=true; break; }
                     Sleep(20);
                     if(!chip_->Locked()) stableSince=std::chrono::steady_clock::now();
                 }
+                if(!settled) Log("direct bootstrap: 5s settle wait expired before 1200 ms continuous lock; proceeding to switch");
                 chip_->SwitchSystem(*requestedSystem_);
                 system_=*requestedSystem_;
                 chip_->Tune(IF(*cableRequested_),Stream(*cableRequested_));
@@ -505,6 +533,7 @@ bool FindBoard(BoardTuner (&tuners)[2]) {
         if(monikers->Next(1,&moniker,nullptr)!=S_OK) break;
         LPOLESTR name=nullptr;
         if(FAILED(moniker->GetDisplayName(nullptr,nullptr,&name))) continue;
+        const std::wstring rawDisplay(name);
         const auto display=Lower(name); CoTaskMemFree(name);
         CComPtr<IPropertyBag> bag; CComVariant friendly;
         if(FAILED(moniker->BindToStorage(nullptr,nullptr,IID_IPropertyBag,reinterpret_cast<void**>(&bag))) ||
@@ -512,7 +541,7 @@ bool FindBoard(BoardTuner (&tuners)[2]) {
         const int slot=Target(display.c_str(),friendly.bstrVal);
         if(slot<0 || (!board.empty() && BoardPath(display.c_str())!=board)) continue;
         board=BoardPath(display.c_str());
-        tuners[slot]={display,moniker};
+        tuners[slot]={rawDisplay,moniker};
     }
     return tuners[0].moniker && tuners[1].moniker;
 }
