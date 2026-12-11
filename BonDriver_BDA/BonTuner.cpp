@@ -66,12 +66,20 @@ void CBonTuner::Init(HMODULE hModule)
 }
 
 // 静的変数の解放
-void CBonTuner::Finalize(void)
+void CBonTuner::Finalize(BOOL bProcessTerminating)
 {
-	// 未解放のインスタンスが残っていれば解放
-	for (auto it = st_InstanceList.begin(); it != st_InstanceList.end();) {
-		SAFE_RELEASE(*it);
-		it = st_InstanceList.erase(it);
+	if (bProcessTerminating) {
+		// プロセス終了時はOSがリソースを回収するため、ローダーロック下での破棄を行わない
+		return;
+	}
+
+	// DLL_PROCESS_DETACH のローダーロック下でスレッド終了待ちを行うとデッドロックするため
+	// 未解放インスタンスが残っている場合は警告ログのみ出力する
+	::EnterCriticalSection(&CBonTuner::st_LockInstanceList);
+	size_t remainCount = st_InstanceList.size();
+	::LeaveCriticalSection(&CBonTuner::st_LockInstanceList);
+	if (remainCount > 0) {
+		OutputDebug(L"Finalize: %zu unreleased CBonTuner instance(s) detected on DLL_PROCESS_DETACH.\n", remainCount);
 	}
 
 	::DeleteCriticalSection(&CBonTuner::st_LockInstanceList);
@@ -136,8 +144,10 @@ CBonTuner::CBonTuner()
 	m_sIniFilePath(L""),
 	m_hOnStreamEvent(NULL),
 	m_hOnDecodeEvent(NULL),
+	m_hCloseEvent(NULL),
 	m_LastBuff(NULL),
 	m_bRecvStarted(FALSE),
+	m_hProcess(NULL),
 	m_hStreamThread(NULL),
 	m_bIsSetStreamThread(FALSE),
 	m_hSemaphore(NULL),
@@ -171,6 +181,11 @@ CBonTuner::CBonTuner()
 
 	HANDLE h = ::GetCurrentProcess();
 	::DuplicateHandle(h, h, h, &m_hProcess, 0, FALSE, DUPLICATE_SAME_ACCESS);
+
+	// TS受信イベント・Decodeイベント・クローズ通知イベント作成
+	m_hOnStreamEvent = ::CreateEvent(NULL, FALSE, FALSE, NULL);
+	m_hOnDecodeEvent = ::CreateEvent(NULL, FALSE, FALSE, NULL);
+	m_hCloseEvent = ::CreateEvent(NULL, TRUE, TRUE, NULL);
 
 	ReadIniFile();
 
@@ -210,6 +225,10 @@ CBonTuner::~CBonTuner()
 		SAFE_CLOSE_HANDLE(m_aCOMProc.hThread);
 	}
 
+	SAFE_DELETE(m_LastBuff);
+	SAFE_CLOSE_HANDLE(m_hCloseEvent);
+	SAFE_CLOSE_HANDLE(m_hOnDecodeEvent);
+	SAFE_CLOSE_HANDLE(m_hOnStreamEvent);
 	SAFE_CLOSE_HANDLE(m_hStreamThread);
 	SAFE_CLOSE_HANDLE(m_hProcess);
 
@@ -320,11 +339,15 @@ const BOOL CBonTuner::_OpenTuner(void)
 			hr = LoadTunerSignalStatisticsDemodNode();
 		}
 
-		// TS受信イベント作成
-		m_hOnStreamEvent = ::CreateEvent(NULL, FALSE, FALSE, NULL);
-
-		// Decodeイベント作成
-		m_hOnDecodeEvent = ::CreateEvent(NULL, FALSE, FALSE, NULL);
+		// イベント状態リセット
+		if (m_hOnStreamEvent)
+			::ResetEvent(m_hOnStreamEvent);
+		if (m_hOnDecodeEvent)
+			::ResetEvent(m_hOnDecodeEvent);
+		if (m_hCloseEvent)
+			::ResetEvent(m_hCloseEvent);
+		if (m_aDecodeProc.hTerminateRequest)
+			::ResetEvent(m_aDecodeProc.hTerminateRequest);
 
 		// Decode処理専用スレッド起動
 		m_aDecodeProc.hThread = ::CreateThread(NULL, 0, CBonTuner::DecodeProcThread, this, 0, NULL);
@@ -372,17 +395,17 @@ void CBonTuner::CloseTuner(void)
 	return;
 }
 
-void CBonTuner::_CloseTuner(void)
+void CBonTuner::_CloseTuner(BOOL bReOpen)
 {
 	m_bOpened = FALSE;
 
 	PowerSetOnClosing();
 
-	// グラフ停止
-	StopGraph();
-
 	// コールバック関数停止
 	StopRecv();
+
+	// グラフ停止
+	StopGraph();
 
 	// Decode処理専用スレッド終了
 	if (m_aDecodeProc.hThread) {
@@ -391,15 +414,16 @@ void CBonTuner::_CloseTuner(void)
 		SAFE_CLOSE_HANDLE(m_aDecodeProc.hThread);
 	}
 
-	// Decodeイベント開放
-	SAFE_CLOSE_HANDLE(m_hOnDecodeEvent);
+	// イベントリセット（WaitTsStream待機中のハンドル破棄を避けるためクローズはデストラクタで行う）
+	if (m_hOnDecodeEvent)
+		::ResetEvent(m_hOnDecodeEvent);
+	if (m_hOnStreamEvent)
+		::ResetEvent(m_hOnStreamEvent);
+	if (!bReOpen && m_hCloseEvent)
+		::SetEvent(m_hCloseEvent);
 
-	// TS受信イベント解放
-	SAFE_CLOSE_HANDLE(m_hOnStreamEvent);
-
-	// バッファ解放
+	// バッファ解放（m_LastBuffはGetTsStream側で参照中の可能性があるためここではdeleteしない）
 	PurgeTsStream();
-	SAFE_DELETE(m_LastBuff);
 
 	// チューナの信号状態取得用インターフェース解放
 	UnloadTunerSignalStatistics();
@@ -503,15 +527,19 @@ const float CBonTuner::_GetSignalLevel(void)
 
 const DWORD CBonTuner::WaitTsStream(const DWORD dwTimeOut)
 {
-	if( m_hOnDecodeEvent == NULL ){
+	if (m_hOnDecodeEvent == NULL || m_hCloseEvent == NULL) {
 		return WAIT_ABANDONED;
 	}
 
+	HANDLE hEvents[2] = { m_hCloseEvent, m_hOnDecodeEvent };
 	DWORD dwRet;
 	if (m_nWaitTsSleep) {
 		// WaitTsSleep が指定されている場合
-		dwRet = ::WaitForSingleObject(m_hOnDecodeEvent, 0);
-		// イベントがシグナル状態でなければ指定時間待機する
+		dwRet = ::WaitForMultipleObjects(2, hEvents, FALSE, 0);
+		if (dwRet == WAIT_OBJECT_0)
+			return WAIT_ABANDONED;
+		if (dwRet == WAIT_OBJECT_0 + 1)
+			return WAIT_OBJECT_0;
 		if (dwRet != WAIT_TIMEOUT)
 			return dwRet;
 
@@ -519,7 +547,11 @@ const DWORD CBonTuner::WaitTsStream(const DWORD dwTimeOut)
 	}
 
 	// イベントがシグナル状態になるのを待つ
-	dwRet = ::WaitForSingleObject(m_hOnDecodeEvent, (dwTimeOut)? dwTimeOut : INFINITE);
+	dwRet = ::WaitForMultipleObjects(2, hEvents, FALSE, (dwTimeOut) ? dwTimeOut : INFINITE);
+	if (dwRet == WAIT_OBJECT_0)
+		return WAIT_ABANDONED;
+	if (dwRet == WAIT_OBJECT_0 + 1)
+		return WAIT_OBJECT_0;
 	return dwRet;
 }
 
@@ -847,7 +879,8 @@ DWORD WINAPI CBonTuner::COMProcThread(LPVOID lpParameter)
 	OutputDebug(L"COMProcThread: Thread created.\n");
 
 	// COM初期化
-	hr = ::CoInitializeEx(NULL, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE | COINIT_SPEED_OVER_MEMORY);
+	const HRESULT hrCoInit = ::CoInitializeEx(NULL, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE | COINIT_SPEED_OVER_MEMORY);
+	hr = hrCoInit;
 
 	HANDLE h[2] = {
 		pCOMProc->hTerminateRequest,
@@ -1008,7 +1041,7 @@ DWORD WINAPI CBonTuner::COMProcThread(LPVOID lpParameter)
 			// CH切替動作試行後のOpenTuner再実行
 			if (pCOMProc->bDoReOpenTuner) {
 				// OpenTuner再実行
-				pSys->_CloseTuner();
+				pSys->_CloseTuner(TRUE);
 				if (pSys->_OpenTuner() && (!pCOMProc->CheckReOpenChannel() || pSys->_SetChannel(pCOMProc->dwReOpenSpace, pCOMProc->dwReOpenChannel))) {
 					// OpenTunerに成功し、SetChannnelに成功もしくは必要ない
 					OutputDebug(L"COMProcThread: Re-OpenTuner SUCCESS.\n");
@@ -1053,7 +1086,8 @@ DWORD WINAPI CBonTuner::COMProcThread(LPVOID lpParameter)
 	SAFE_DELETE(pSys->m_pDSFilterEnumCapture);
 	pSys->m_UsableTunerCaptureList.clear();
 
-	::CoUninitialize();
+	if (SUCCEEDED(hrCoInit))
+		::CoUninitialize();
 	OutputDebug(L"COMProcThread: Thread terminated.\n");
 
 	return 0;
@@ -1071,7 +1105,8 @@ DWORD WINAPI CBonTuner::DecodeProcThread(LPVOID lpParameter)
 	OutputDebug(L"DecodeProcThread: Thread created.\n");
 
 	// COM初期化
-	hr = ::CoInitializeEx(NULL, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE | COINIT_SPEED_OVER_MEMORY);
+	const HRESULT hrCoInit = ::CoInitializeEx(NULL, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE | COINIT_SPEED_OVER_MEMORY);
+	hr = hrCoInit;
 
 	// IBdaSpecialsによるデコード処理が必要かどうか
 	BOOL b = FALSE;
@@ -1190,7 +1225,8 @@ DWORD WINAPI CBonTuner::DecodeProcThread(LPVOID lpParameter)
 		}
 	}
 
-	::CoUninitialize();
+	if (SUCCEEDED(hrCoInit))
+		::CoUninitialize();
 	OutputDebug(L"DecodeProcThread: Thread terminated.\n");
 
 	return 0;
@@ -1200,9 +1236,12 @@ int CALLBACK CBonTuner::RecvProc(void* pParam, BYTE* pbData, size_t size)
 {
 	CBonTuner* pSys = (CBonTuner*)pParam;
 
-	if (pSys->m_hStreamThread == NULL) {
-		::DuplicateHandle(pSys->m_hProcess, GetCurrentThread(), GetCurrentProcess(), &(pSys->m_hStreamThread), 0, FALSE, 2);
-		pSys->m_bIsSetStreamThread = TRUE;
+	if (pSys->m_hStreamThread == NULL && pSys->m_hProcess != NULL) {
+		HANDLE hThread = NULL;
+		if (::DuplicateHandle(pSys->m_hProcess, ::GetCurrentThread(), ::GetCurrentProcess(), &hThread, 0, FALSE, DUPLICATE_SAME_ACCESS)) {
+			pSys->m_hStreamThread = hThread;
+			pSys->m_bIsSetStreamThread = TRUE;
+		}
 	}
 
 	pSys->m_BitRate.AddRate((DWORD)size);
@@ -3046,7 +3085,8 @@ void CBonTuner::PowerSetOnOpened(void)
 	}
 
 	m_hPowerSetLock = ::CreateMutexW(&saNull, FALSE, POWER_SET_LOCK_NAME);
-	if (m_hPowerSetLock && ::WaitForSingleObject(m_hPowerSetLock, POWER_SET_WAIT_MSEC) == WAIT_OBJECT_0) {
+	DWORD dwPowerWait = m_hPowerSetLock ? ::WaitForSingleObject(m_hPowerSetLock, POWER_SET_WAIT_MSEC) : WAIT_FAILED;
+	if (dwPowerWait == WAIT_OBJECT_0 || dwPowerWait == WAIT_ABANDONED) {
 		BOOL bRet = FALSE;
 		// このオブジェクトは最後に閉じたかどうか知るための単なるフラグ
 		m_hPowerSetFlag = ::CreateMutexW(&saNull, FALSE, POWER_SET_FLAG_NAME);
@@ -3078,7 +3118,8 @@ void CBonTuner::PowerSetOnClosing(void)
 		funcPowerSetActiveScheme = (DWORD (WINAPI *)(HKEY, const GUID *))::GetProcAddress(hModule, "PowerSetActiveScheme");
 
 	if (m_hPowerSetFlag) {
-		if (::WaitForSingleObject(m_hPowerSetLock, POWER_SET_WAIT_MSEC) == WAIT_OBJECT_0) {
+		DWORD dwPowerWait = ::WaitForSingleObject(m_hPowerSetLock, POWER_SET_WAIT_MSEC);
+		if (dwPowerWait == WAIT_OBJECT_0 || dwPowerWait == WAIT_ABANDONED) {
 			BOOL bRet = FALSE;
 			BOOL bLog = FALSE;
 			SAFE_CLOSE_HANDLE(m_hPowerSetFlag);
@@ -3821,29 +3862,31 @@ void CBonTuner::StopGraph(void)
 {
 	HRESULT hr;
 	if (m_pIMediaControl) {
-		SAFE_CLOSE_HANDLE(m_hStreamThread);
-		m_bIsSetStreamThread = FALSE;
-
 		// a workaround for WinXP SP3
 		// CBonTuner::LoadAndConnectDevice() にて動作するチューナが一つもなかったとき、
 		// m_pIMediaControl->Stop() の内部で MsDvbNp.ax が access violation を起こす。
 		// なので、Stop する必要のないときは何もしないようにする
 		OAFilterState fs;
+		BOOL bAlreadyStopped = FALSE;
 		if (FAILED(hr = m_pIMediaControl->GetState(100, &fs))) {
 			OutputDebug(L"IMediaControl::GetState failed.\n");
 		}
-		else {
-			if (fs == State_Stopped)
-				return;
+		else if (fs == State_Stopped) {
+			bAlreadyStopped = TRUE;
 		}
 
-		if (FAILED(hr = m_pIMediaControl->Pause())) {
-			OutputDebug(L"IMediaControl::Pause failed.\n");
+		if (!bAlreadyStopped) {
+			if (FAILED(hr = m_pIMediaControl->Pause())) {
+				OutputDebug(L"IMediaControl::Pause failed.\n");
+			}
+
+			if (FAILED(hr = m_pIMediaControl->Stop())) {
+				OutputDebug(L"IMediaControl::Stop failed.\n");
+			}
 		}
 
-		if (FAILED(hr = m_pIMediaControl->Stop())) {
-			OutputDebug(L"IMediaControl::Stop failed.\n");
-		}
+		SAFE_CLOSE_HANDLE(m_hStreamThread);
+		m_bIsSetStreamThread = FALSE;
 	}
 }
 
