@@ -1683,10 +1683,16 @@ void CBonTuner::ReadIniFile(void)
 
 	// ストリームデータバッファ1個分のサイズ
 	// 188×設定数(bytes)
-	m_nBuffSize = 188 * (size_t)IniFileAccess.ReadKeyISectionData(L"BuffSize", 1024);
+	int nBuffSize = IniFileAccess.ReadKeyISectionData(L"BuffSize", 1024);
+	if (nBuffSize < 0)
+		nBuffSize = 0;
+	m_nBuffSize = 188 * (size_t)nBuffSize;
 
 	// ストリームデータバッファの最大個数
-	m_nMaxBuffCount = (size_t)IniFileAccess.ReadKeyISectionData(L"MaxBuffCount", 512);
+	int nMaxBuffCount = IniFileAccess.ReadKeyISectionData(L"MaxBuffCount", 512);
+	if (nMaxBuffCount < 1)
+		nMaxBuffCount = 1;
+	m_nMaxBuffCount = (size_t)nMaxBuffCount;
 
 	// WaitTsStream時、指定された個数分のストリームデータバッファが貯まるまで待機する
 	// チューナのCPU負荷が高いときは数値を大き目にすると効果がある場合もある
@@ -1797,8 +1803,10 @@ void CBonTuner::ReadIniFile(void)
 			// 局発周波数 (KHz)
 			// 全偏波共通での設定があれば読み込む
 			key = prefix1 + L"Oscillator";
-			m_aSatellite[satellite].Polarisation[polarisation].LowOscillator = m_aSatellite[satellite].Polarisation[polarisation].HighOscillator
-				= (long)IniFileAccess.ReadKeyISectionData(key, m_aSatellite[satellite].Polarisation[polarisation].HighOscillator);
+			if (IniFileAccess.ReadKeySSectionData(key, L"") != L"") {
+				m_aSatellite[satellite].Polarisation[polarisation].LowOscillator = m_aSatellite[satellite].Polarisation[polarisation].HighOscillator
+					= (long)IniFileAccess.ReadKeyISectionData(key, m_aSatellite[satellite].Polarisation[polarisation].HighOscillator);
+			}
 			key = prefix1 + L"HighOscillator";
 			m_aSatellite[satellite].Polarisation[polarisation].HighOscillator
 				= (long)IniFileAccess.ReadKeyISectionData(key, m_aSatellite[satellite].Polarisation[polarisation].HighOscillator);
@@ -1807,8 +1815,10 @@ void CBonTuner::ReadIniFile(void)
 				= (long)IniFileAccess.ReadKeyISectionData(key, m_aSatellite[satellite].Polarisation[polarisation].LowOscillator);
 			// 個別設定があれば上書きで読み込む
 			key = prefix2 + L"Oscillator";
-			m_aSatellite[satellite].Polarisation[polarisation].LowOscillator = m_aSatellite[satellite].Polarisation[polarisation].HighOscillator
-				= (long)IniFileAccess.ReadKeyISectionData(key, m_aSatellite[satellite].Polarisation[polarisation].HighOscillator);
+			if (IniFileAccess.ReadKeySSectionData(key, L"") != L"") {
+				m_aSatellite[satellite].Polarisation[polarisation].LowOscillator = m_aSatellite[satellite].Polarisation[polarisation].HighOscillator
+					= (long)IniFileAccess.ReadKeyISectionData(key, m_aSatellite[satellite].Polarisation[polarisation].HighOscillator);
+			}
 			key = prefix2 + L"HighOscillator";
 			m_aSatellite[satellite].Polarisation[polarisation].HighOscillator
 				= (long)IniFileAccess.ReadKeyISectionData(key, m_aSatellite[satellite].Polarisation[polarisation].HighOscillator);
@@ -2430,17 +2440,16 @@ void CBonTuner::ReadIniFile(void)
 					break;
 			}
 			std::wstring genSpace = common::WStringToUpperCase(buf2[0]);
-			unsigned int offset = common::WStringToLong(buf2[1]);
-			unsigned int count = common::WStringToLong(buf2[2]);
-			if (count < 1) {
-				count = 999;
-			}
+			long rawOffset = common::WStringToLong(buf2[1]);
+			unsigned int offset = (rawOffset < 0) ? 0U : (unsigned int)rawOffset;
+			long rawCount = common::WStringToLong(buf2[2]);
+			unsigned int count = (rawCount < 1) ? 999U : (unsigned int)rawCount;
 			unsigned int relativeTS = 0;
 			std::wstring postfix = L"/TS%d";
 			if (genSpace == L"VHF-L") {
 				Generate.Space = eChGenerateVHF_L;
 				Generate.Offset = min(offset, 3UL - 1UL);
-				Generate.Count = min(count, 3UL - offset);
+				Generate.Count = min(count, 3UL - Generate.Offset);
 				Generate.ModulationNumber = 0UL;
 				Generate.TuningFreq = 0UL;
 				Generate.NameFormat = L"%dch";
@@ -2449,7 +2458,7 @@ void CBonTuner::ReadIniFile(void)
 			else if (genSpace == L"VHF-H") {
 				Generate.Space = eChGenerateVHF_H;
 				Generate.Offset = min(offset, 9UL - 1UL);
-				Generate.Count = min(count, 9UL - offset);
+				Generate.Count = min(count, 9UL - Generate.Offset);
 				Generate.ModulationNumber = 0UL;
 				Generate.TuningFreq = 0UL;
 				Generate.NameFormat = L"%dch";
@@ -2458,7 +2467,7 @@ void CBonTuner::ReadIniFile(void)
 			else if (genSpace == L"VHF-4+") {
 				Generate.Space = eChGenerateVHF_4Plus;
 				Generate.Offset = min(offset, 4UL - 1UL);
-				Generate.Count = min(count, 4UL - offset);
+				Generate.Count = min(count, 4UL - Generate.Offset);
 				Generate.ModulationNumber = 0UL;
 				Generate.TuningFreq = 0UL;
 				Generate.NameFormat = L"%dch+";
@@ -2467,7 +2476,7 @@ void CBonTuner::ReadIniFile(void)
 			else if (genSpace == L"UHF") {
 				Generate.Space = eChGenerateUHF;
 				Generate.Offset = min(offset, 50UL - 1UL);
-				Generate.Count = min(count, 50UL - offset);
+				Generate.Count = min(count, 50UL - Generate.Offset);
 				Generate.ModulationNumber = 0UL;
 				Generate.TuningFreq = 0UL;
 				Generate.NameFormat = L"%dch";
@@ -2476,7 +2485,7 @@ void CBonTuner::ReadIniFile(void)
 			else if (genSpace == L"CATV-L") {
 				Generate.Space = eChGenerateCATV_L;
 				Generate.Offset = min(offset, 10UL - 1UL);
-				Generate.Count = min(count, 10UL - offset);
+				Generate.Count = min(count, 10UL - Generate.Offset);
 				Generate.ModulationNumber = 0UL;
 				Generate.TuningFreq = 0UL;
 				Generate.NameFormat = L"C%dch";
@@ -2485,7 +2494,7 @@ void CBonTuner::ReadIniFile(void)
 			else if (genSpace == L"CATV-22+") {
 				Generate.Space = eChGenerateCATV_22Plus;
 				Generate.Offset = min(offset, 1UL - 1UL);
-				Generate.Count = min(count, 1UL - offset);
+				Generate.Count = min(count, 1UL - Generate.Offset);
 				Generate.ModulationNumber = 0UL;
 				Generate.TuningFreq = 0UL;
 				Generate.NameFormat = L"C%dch+";
@@ -2494,7 +2503,7 @@ void CBonTuner::ReadIniFile(void)
 			else if (genSpace == L"CATV-H") {
 				Generate.Space = eChGenerateCATV_H;
 				Generate.Offset = min(offset, 41UL - 1UL);
-				Generate.Count = min(count, 41UL - offset);
+				Generate.Count = min(count, 41UL - Generate.Offset);
 				Generate.ModulationNumber = 0UL;
 				Generate.TuningFreq = 0UL;
 				Generate.NameFormat = L"C%dch";
@@ -2503,7 +2512,7 @@ void CBonTuner::ReadIniFile(void)
 			else if (genSpace == L"CATV-24+") {
 				Generate.Space = eChGenerateCATV_24Plus;
 				Generate.Offset = min(offset, 4UL - 1UL);
-				Generate.Count = min(count, 4UL - offset);
+				Generate.Count = min(count, 4UL - Generate.Offset);
 				Generate.ModulationNumber = 0UL;
 				Generate.TuningFreq = 0UL;
 				Generate.NameFormat = L"C%dch+";
@@ -2512,7 +2521,7 @@ void CBonTuner::ReadIniFile(void)
 			else if (genSpace == L"BS1") {
 				Generate.Space = eChGenerateBS1;
 				Generate.Offset = min(offset, 12UL - 1UL);
-				Generate.Count = min(count, 12UL - offset);
+				Generate.Count = min(count, 12UL - Generate.Offset);
 				Generate.ModulationNumber = 0UL;
 				Generate.SatelliteNumber = 0UL;
 				Generate.TuningFreq = 0UL;
@@ -2526,7 +2535,7 @@ void CBonTuner::ReadIniFile(void)
 			else if (genSpace == L"ND2") {
 				Generate.Space = eChGenerateND2;
 				Generate.Offset = min(offset, 12UL - 1UL);
-				Generate.Count = min(count, 12UL - offset);
+				Generate.Count = min(count, 12UL - Generate.Offset);
 				Generate.ModulationNumber = 0UL;
 				Generate.SatelliteNumber = 0UL;
 				Generate.TuningFreq = 0UL;
@@ -2539,7 +2548,7 @@ void CBonTuner::ReadIniFile(void)
 			else if (genSpace == L"JD17A") {
 				Generate.Space = eChGenerateJD17A;
 				Generate.Offset = min(offset, 12UL - 1UL);
-				Generate.Count = min(count, 12UL - offset);
+				Generate.Count = min(count, 12UL - Generate.Offset);
 				Generate.ModulationNumber = 0UL;
 				Generate.SatelliteNumber = 0UL;
 				Generate.TuningFreq = 0UL;
@@ -2549,7 +2558,7 @@ void CBonTuner::ReadIniFile(void)
 			else if (genSpace == L"JD17B") {
 				Generate.Space = eChGenerateJD17B;
 				Generate.Offset = min(offset, 16UL - 1UL);
-				Generate.Count = min(count, 16UL - offset);
+				Generate.Count = min(count, 16UL - Generate.Offset);
 				Generate.ModulationNumber = 0UL;
 				Generate.SatelliteNumber = 0UL;
 				Generate.TuningFreq = 0UL;
@@ -2559,7 +2568,7 @@ void CBonTuner::ReadIniFile(void)
 			else if (genSpace == L"JD1") {
 				Generate.Space = eChGenerateJD1;
 				Generate.Offset = min(offset, 16UL - 1UL);
-				Generate.Count = min(count, 16UL - offset);
+				Generate.Count = min(count, 16UL - Generate.Offset);
 				Generate.ModulationNumber = 0UL;
 				Generate.SatelliteNumber = 0UL;
 				Generate.TuningFreq = 0UL;
@@ -2578,7 +2587,7 @@ void CBonTuner::ReadIniFile(void)
 			else if (genSpace == L"OPTICAST-11+") {
 				Generate.Space = eChGenerateOpticast_11Plus;
 				Generate.Offset = min(offset, 2UL - 1UL);
-				Generate.Count = min(count, 2UL - offset);
+				Generate.Count = min(count, 2UL - Generate.Offset);
 				Generate.ModulationNumber = 0UL;
 				Generate.TuningFreq = 0UL;
 				Generate.NameFormat = L"H%03d+";
@@ -2587,7 +2596,7 @@ void CBonTuner::ReadIniFile(void)
 			else if (genSpace == L"OPTICAST-26+") {
 				Generate.Space = eChGenerateOpticast_26Plus;
 				Generate.Offset = min(offset, 3UL - 1UL);
-				Generate.Count = min(count, 3UL - offset);
+				Generate.Count = min(count, 3UL - Generate.Offset);
 				Generate.ModulationNumber = 0UL;
 				Generate.TuningFreq = 0UL;
 				Generate.NameFormat = L"H%03d+";
@@ -2614,11 +2623,25 @@ void CBonTuner::ReadIniFile(void)
 
 			// 変調方式番号
 			if (buf[1] != L"") {
-				Generate.ModulationNumber = common::WStringToLong(buf[1]);
+				long modNum = common::WStringToLong(buf[1]);
+				if (modNum >= 0 && modNum < (long)MAX_MODULATION) {
+					Generate.ModulationNumber = (unsigned int)modNum;
+				}
+				else {
+					OutputDebug(L"ReadIniFile: Invalid ModulationNumber (%ld) in ChannelGenerate.
+", modNum);
+				}
 			}
 			// 衛星番号
 			if (buf[2] != L"") {
-				Generate.SatelliteNumber = common::WStringToLong(buf[2]);
+				long satNum = common::WStringToLong(buf[2]);
+				if (satNum >= 0 && satNum < (long)MAX_SATELLITE) {
+					Generate.SatelliteNumber = (unsigned int)satNum;
+				}
+				else {
+					OutputDebug(L"ReadIniFile: Invalid SatelliteNumber (%ld) in ChannelGenerate.
+", satNum);
+				}
 			}
 			// 先頭チャンネル番号
 			if (buf[3] != L"") {
@@ -2917,7 +2940,7 @@ void CBonTuner::ReadIniFile(void)
 		OutputDebug(L"%s: dwNumChannel = %d.\n", section.c_str(), itSpace->second.dwNumChannel);
 
 		// CH切替動作を強制的に2度行う場合の対象CH
-		if (m_bLockTwice) {
+		if (m_bLockTwice && itSpace->second.dwNumChannel > 0) {
 			std::wstring s = IniFileAccess.ReadKeySSectionData(L"ChannelLockTwiceTarget", L"");
 			if (s != L"") {
 				while (1) {
@@ -2925,8 +2948,9 @@ void CBonTuner::ReadIniFile(void)
 					std::wstring token;
 					std::wstring::size_type pos = common::WStringSplit(&s, L',', &token);
 					if (token != L"") {
-						DWORD begin = 0;
-						DWORD end = itSpace->second.dwNumChannel - 1;
+						long maxCh = (long)(itSpace->second.dwNumChannel - 1);
+						long begin = 0;
+						long end = maxCh;
 						// さらに'-'区切りの数値に分解
 						std::wstring left;
 						std::wstring right(token);
@@ -2945,9 +2969,13 @@ void CBonTuner::ReadIniFile(void)
 								end = common::WStringToLong(right);
 							}
 						}
+						if (begin < 0)
+							begin = 0;
+						if (end > maxCh)
+							end = maxCh;
 						// 対象範囲のCHのFlagをSetする
-						for (DWORD ch = begin; ch <= end; ch++) {
-							auto itCh = itSpace->second.Channels.find(ch);
+						for (long ch = begin; ch <= end; ch++) {
+							auto itCh = itSpace->second.Channels.find((DWORD)ch);
 							if (itCh != itSpace->second.Channels.end()) {
 								itCh->second.LockTwiceTarget = TRUE;
 							}

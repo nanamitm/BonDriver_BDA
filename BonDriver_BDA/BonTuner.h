@@ -648,6 +648,8 @@ protected:
 		DWORD dwNumChannel;								// チャンネル数
 		TuningSpaceData(void)
 			: FrequencyOffset(0),
+			  DVBSystemTypeNumber(0),
+			  TSMFMode(0),
 			  dwNumChannel(0)
 		{
 		};
@@ -1155,14 +1157,12 @@ protected:
 	// チャンネル名自動生成 inline 関数
 	inline std::basic_string<TCHAR> MakeChannelName(const CBonTuner::ChData* const pChData)
 	{
-		std::basic_string<TCHAR> format;
 		long m = pChData->Frequency / 1000;
 		long k = pChData->Frequency % 1000;
 		if (k == 0)
-			format = _T("%s/%05ld%c/%s");
+			return common::TStringPrintf(_T("%s/%05ld%c/%s"), m_sSatelliteName[pChData->Satellite].c_str(), m, PolarisationChar[pChData->Polarisation], m_sModulationName[pChData->ModulationType].c_str());
 		else
-			format = _T("%s/%05ld.%03ld%c/%s");
-		return common::TStringPrintf(format.c_str(), m_sSatelliteName[pChData->Satellite].c_str(), m, PolarisationChar[pChData->Polarisation], m_sModulationName[pChData->ModulationType].c_str());
+			return common::TStringPrintf(_T("%s/%05ld.%03ld%c/%s"), m_sSatelliteName[pChData->Satellite].c_str(), m, k, PolarisationChar[pChData->Polarisation], m_sModulationName[pChData->ModulationType].c_str());
 	}
 };
 
